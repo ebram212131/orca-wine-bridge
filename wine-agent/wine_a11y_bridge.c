@@ -1164,7 +1164,13 @@ int main(int argc, char **argv) {
         0, 0, WINEVENT_OUTOFCONTEXT
     );
 
+    /* Only the 64-bit agent hosts the NVDA Controller RPC server (the way
+     * real NVDA does: the controller interfaces live in nvda.exe, and 32-bit
+     * clients reach them through bitness-agnostic ncalrpc). The 32-bit
+     * (WoW64) agent is built with -DAGENT_NO_RPC and skips it entirely. */
+#ifndef AGENT_NO_RPC
     start_nvda_rpc_server();
+#endif
 
     HANDLE io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
     fprintf(stderr, "wine-a11y-bridge stdio ready (version=%s hook=%p uia=%p)\n",
@@ -1184,7 +1190,9 @@ int main(int argc, char **argv) {
     }
 
     g_running = 0;
+#ifndef AGENT_NO_RPC
     stop_nvda_rpc_server();
+#endif
     if (g_fake_nvda_wnd) {
         DestroyWindow(g_fake_nvda_wnd);
         g_fake_nvda_wnd = NULL;

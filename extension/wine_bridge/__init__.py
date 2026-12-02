@@ -42,17 +42,19 @@ log = logging.getLogger(__name__)
 
 _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
 _AGENT32_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge32.exe")
-# The same agent binaries under the process names real NVDA runs: nvda.exe
-# (64-bit) and nvda_slave.exe (the 32-bit one). Games that detect screen
-# readers by scanning the process list — WMI Win32_Process, Toolhelp32
-# snapshots, "is there an nvda.exe" checks — find these the same way they
-# find the BlindGameTalk reference stand-in. The agents are LAUNCHED under
-# these names; wine-a11y-bridge.exe stays as an alias for older setups.
+# The 64-bit agent is additionally deployed under the process name real NVDA
+# runs — nvda.exe — so games that detect screen readers by scanning the
+# process list (WMI Win32_Process, Toolhelp32 snapshots, "is there an
+# nvda.exe" checks) find it the same way they find the BlindGameTalk
+# reference stand-in, which ships exactly that one binary and nothing else.
+# It is LAUNCHED under that name; wine-a11y-bridge.exe stays as an alias for
+# older setups. Real NVDA's other process, nvda_slave.exe, is an on-demand
+# helper that drives NvdaControllerInternal — NVDA's in-process control
+# interface, which this bridge deliberately never serves — so it is neither
+# shipped nor needed as a detection signal, and the 32-bit agent keeps
+# running under its own name.
 _NVDA_EXE = os.path.join(os.path.dirname(__file__), "nvda.exe")
-_NVDA_SLAVE_EXE = os.path.join(os.path.dirname(__file__), "nvda_slave.exe")
 _SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
-_CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dll")
-_CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
 _SAPI64_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts64.dll")
 _SAPI32_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts32.dll")
 _HOOK64_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook.dll")
@@ -62,7 +64,7 @@ _UIA32_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy32.dll")
 
 
 def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
-    """Ensure nvdaControllerClient, SAPI5 TTS, hook DLLs, and agents are deployed and registered in the prefix.
+    """Ensure the SAPI5 TTS engine, hook DLLs, and agents are deployed and registered in the prefix.
 
     WoW64 layout matters: Wine shares the registry between 32-bit and 64-bit
     views (server-side Software\\Classes is a Wow64 *shared* key), while the
@@ -76,15 +78,14 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
     flip Wine's whole 32-bit view of HKLM\\Software and must be avoided.
 
     Both agents are also mirrored into the prefix (system32 for the 64-bit
-    agent, syswow64 for the 32-bit one), additionally under the process
-    names real NVDA runs — nvda.exe in system32, nvda_slave.exe in
-    syswow64 — so process-list scans see what they see with the
-    BlindGameTalk reference, where the stand-in lives in the Windows system
-    directories under exactly those names.
+    agent, syswow64 for the 32-bit one); the 64-bit agent additionally under
+    nvda.exe in system32 — the process name real NVDA runs, the one binary
+    name the BlindGameTalk reference deploys — so process-list scans see
+    what they see with the reference. No nvdaControllerClient DLLs are
+    deployed: controller clients reach the agent's RPC server directly over
+    ncalrpc, exactly the way the reference works.
     """
     targets = [
-        (_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
-        (_CTRL32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvdaControllerClient32.dll")),
         (_SAPI64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-sapi-tts.dll")),
         (_SAPI32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-sapi-tts.dll")),
         (_HOOK64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-a11y-hook.dll")),
@@ -92,7 +93,6 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
         (_AGENT_EXE, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-a11y-bridge.exe")),
         (_AGENT32_EXE, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-bridge32.exe")),
         (_NVDA_EXE, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvda.exe")),
-        (_NVDA_SLAVE_EXE, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvda_slave.exe")),
     ]
     sapi_updated = False
     for src, dst in targets:
@@ -109,16 +109,27 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
         except OSError:
             pass
 
-    # Drop the per-bitness names older releases deployed: their registration
-    # pointed at the 64-bit file, which is exactly what left 32-bit SAPI apps
-    # silent on WoW64 prefixes (the engine failed to load there).
+    # Drop files older releases deployed and nothing uses any more: the
+    # per-bitness SAPI names (their registration pointed at the 64-bit file,
+    # which is exactly what left 32-bit SAPI apps silent on WoW64 prefixes —
+    # the engine failed to load there), the nvdaControllerClient shims
+    # (controller clients reach the agent's RPC server directly over
+    # ncalrpc), and nvda_slave.exe (real NVDA's slave is an on-demand helper
+    # for NVDA-internal tasks, not a detection signal).
     for dirname in ("system32", "syswow64"):
-        for stale_name in ("wine-sapi-tts64.dll", "wine-sapi-tts32.dll"):
+        for stale_name in (
+            "wine-sapi-tts64.dll",
+            "wine-sapi-tts32.dll",
+            "nvdaControllerClient64.dll",
+            "nvdaControllerClient32.dll",
+            "nvda_slave.exe",
+        ):
             stale = os.path.join(wine_prefix, "drive_c", "windows", dirname, stale_name)
             if os.path.isfile(stale):
                 try:
                     os.remove(stale)
-                    sapi_updated = True
+                    if "wine-sapi-tts" in stale_name:
+                        sapi_updated = True
                 except OSError:
                     pass
 
@@ -816,16 +827,17 @@ class WineBridge(Extension):
                 # Both bitnesses run side by side: a 64-bit agent cannot read
                 # a 32-bit program's controls (and vice versa), so the 32-bit
                 # (WoW64) agent is launched beside the 64-bit one whenever its
-                # binary ships. Each is launched under the process name real
-                # NVDA uses (nvda.exe / nvda_slave.exe) when those copies
-                # exist, so process-list scans detect the stand-in too.
+                # binary ships. The 64-bit one is launched under the process
+                # name real NVDA runs (nvda.exe) when that copy exists, so
+                # process-list scans detect the stand-in too; the 32-bit agent
+                # keeps its own name — no nvda_slave.exe, see the constants
+                # above.
                 if os.path.isfile(_NVDA_EXE):
                     agent64 = _NVDA_EXE
                 else:
                     agent64 = _AGENT_EXE
-                if os.path.isfile(_NVDA_SLAVE_EXE) or os.path.isfile(_AGENT32_EXE):
-                    agent32 = _NVDA_SLAVE_EXE if os.path.isfile(_NVDA_SLAVE_EXE) else _AGENT32_EXE
-                    sock_cmd += ["--agent", agent64, "--agent32", agent32]
+                if os.path.isfile(_AGENT32_EXE):
+                    sock_cmd += ["--agent", agent64, "--agent32", _AGENT32_EXE]
                 else:
                     sock_cmd += ["--agent", agent64]
                 proc = subprocess.Popen(

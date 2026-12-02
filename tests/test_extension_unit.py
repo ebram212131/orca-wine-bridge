@@ -360,7 +360,7 @@ class DeployLayoutTests(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="winebridge-deploy-")
         self.dummy = {}
         for name in (
-            "_CTRL64_DLL", "_CTRL32_DLL", "_SAPI64_DLL", "_SAPI32_DLL",
+            "_SAPI64_DLL", "_SAPI32_DLL",
             "_HOOK64_DLL", "_HOOK32_DLL", "_AGENT_EXE", "_AGENT32_EXE",
         ):
             path = os.path.join(self.tmpdir, name + ".bin")
@@ -410,7 +410,7 @@ class DeployLayoutTests(unittest.TestCase):
         with open(os.path.join(syswow, "wine-sapi-tts.dll"), "rb") as fh:
             self.assertEqual(fh.read(), b"payload-_SAPI32_DLL")
 
-    def test_stale_sapi_names_are_removed(self):
+    def test_stale_names_are_removed(self):
         prefix = self._make_prefix()
         sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
         syswow = os.path.join(prefix, "drive_c", "windows", "syswow64")
@@ -419,6 +419,10 @@ class DeployLayoutTests(unittest.TestCase):
             os.path.join(sys32, "wine-sapi-tts32.dll"),
             os.path.join(syswow, "wine-sapi-tts64.dll"),
             os.path.join(syswow, "wine-sapi-tts32.dll"),
+            os.path.join(sys32, "nvdaControllerClient64.dll"),
+            os.path.join(sys32, "nvda_slave.exe"),
+            os.path.join(syswow, "nvdaControllerClient32.dll"),
+            os.path.join(syswow, "nvda_slave.exe"),
         ]
         for path in stale:
             with open(path, "wb") as fh:

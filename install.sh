@@ -17,7 +17,7 @@ mkdir -p "$EXT_ROOT"
 rm -rf "$EXT_DIR"
 cp -r "$EXT_SRC" "$EXT_DIR"
 chmod +x "$EXT_DIR/wine-a11y-sock" "$EXT_DIR/wine-a11y-bridge.exe" \
-        "$EXT_DIR/nvda.exe" "$EXT_DIR/nvda_slave.exe" 2>/dev/null || true
+        "$EXT_DIR/nvda.exe" "$EXT_DIR/wine-a11y-bridge32.exe" 2>/dev/null || true
 echo "Installed extension to $EXT_DIR"
 
 if command -v orca >/dev/null 2>&1; then
