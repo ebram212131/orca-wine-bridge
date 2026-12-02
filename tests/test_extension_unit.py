@@ -1,0 +1,462 @@
+"""Unit tests for the wine_bridge Orca extension, run against stub Orca/gi modules.
+
+These tests exercise the event-dispatch and presentation logic of the
+extension without requiring a desktop session or a real Orca 51 install:
+
+    python3 tests/test_extension_unit.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests", "stubs"))
+sys.path.insert(0, os.path.join(ROOT, "extension"))
+
+import orca  # noqa: E402,F401  (stub, must be imported before wine_bridge)
+import gi  # noqa: E402,F401  (stub)
+
+from wine_bridge import WineBridge  # noqa: E402
+from wine_bridge.presentation import (  # noqa: E402
+    current_line_text,
+    format_node,
+    resolve_role,
+    resolve_states,
+    role_in_name,
+)
+
+
+def _speak_log(ext: WineBridge) -> list[str]:
+    return [args[0] for kind, args in ext.controller.log if kind == "speak"]
+
+
+def _braille_log(ext: WineBridge) -> list[str]:
+    return [args[0] for kind, args in ext.controller.log if kind == "braille"]
+
+
+def _execute_log(ext: WineBridge) -> list[tuple[str, str]]:
+    return [args for kind, args in ext.controller.log if kind == "execute"]
+
+
+class PresentationTests(unittest.TestCase):
+    def test_role_from_msaa_id(self):
+        self.assertEqual(resolve_role({"role": 0x2B}), "push button")
+        self.assertEqual(resolve_role({"role": 0x2C}), "check box")
+        self.assertEqual(resolve_role({"role": 0x2A}), "edit field")
+
+    def test_role_from_class_fallback(self):
+        self.assertEqual(resolve_role({"role": 0x0A, "className": "Edit"}), "edit field")
+        self.assertEqual(resolve_role({"role": 0x0A, "className": "#32770"}), "dialog")
+
+    def test_role_from_child_item_classes(self):
+        node = {"role": 0x0A, "className": "SysListView32", "idChild": 3, "itemHandle": "0x5"}
+        self.assertEqual(resolve_role(node), "list item")
+
+    def test_role_from_uia_fallback(self):
+        self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50002}), "check box")
+
+    def test_role_default(self):
+        self.assertEqual(resolve_role({}), "window")
+
+    def test_states(self):
+        self.assertEqual(resolve_states({"states": 0x10}), ["checked"])
+        self.assertEqual(resolve_states({"states": 0x11}), ["unavailable", "checked"])
+        self.assertEqual(resolve_states({"states": 0x00100000}), [])
+        self.assertEqual(resolve_states({"states": 0x00100000}, detailed=True), ["focusable"])
+
+    def test_focus_brief(self):
+        text = format_node({"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}, event="focus")
+        self.assertEqual(text, "OK, push button")
+
+    def test_focus_checked_checkbox(self):
+        text = format_node({"name": "Enable sound", "role": 0x2C, "states": 0x10}, event="focus")
+        self.assertEqual(text, "Enable sound, check box, checked")
+
+    def test_focus_list_item_position(self):
+        node = {"name": "File.txt", "role": 0x22, "states": 0x2, "pos": [2, 5]}
+        self.assertEqual(format_node(node, event="selection"), "File.txt, list item, 2 of 5, selected")
+
+    def test_tree_level(self):
+        node = {"name": "Documents", "role": 0x24, "states": 0x400, "pos": [1, 0, 2]}
+        self.assertEqual(format_node(node, event="focus"), "Documents, tree item, level 2, collapsed")
+
+    def test_window_focus_is_title_only(self):
+        self.assertEqual(format_node({"name": "Notepad", "role": 0x09}, event="focus"), "Notepad")
+
+    def test_edit_field_focus_announces_line(self):
+        node = {
+            "name": "Untitled - Editor",
+            "role": 0x2A,
+            "className": "RichEdit20W",
+            "value": "first line\nsecond line\nthird line",
+            "caret": [17],
+        }
+        self.assertEqual(format_node(node, event="focus"), "second line, edit field")
+
+    def test_caret_event_announces_line(self):
+        node = {"value": "hello world\ncruel world", "caret": [5]}
+        self.assertEqual(format_node(node, event="caret"), "hello world")
+
+    def test_name_change(self):
+        self.assertEqual(format_node({"name": "Done"}, event="nameChange"), "Done")
+        self.assertEqual(
+            format_node({"name": "Done"}, event="nameChange", verbosity="detailed"),
+            "Name changed to Done.",
+        )
+
+    def test_value_change(self):
+        self.assertEqual(format_node({"value": "42"}, event="valueChange"), "42")
+        self.assertEqual(
+            format_node({"name": "Volume", "role": 0x33, "value": "42"}, event="valueChange", verbosity="detailed"),
+            "Volume, slider, 42",
+        )
+
+    def test_menu_end_is_skipped(self):
+        self.assertEqual(format_node({"name": "x"}, event="menuEnd"), "")
+
+    def test_state_change_never_says_focused(self):
+        # The state change the focus bit itself raises used to read the
+        # control again with "focused" appended; Orca never says "focused".
+        text = format_node({"name": "OK", "role": 0x2B, "states": 0x100004}, event="stateChange")
+        self.assertEqual(text, "OK, push button")
+
+    def test_role_not_repeated_when_name_carries_it(self):
+        self.assertEqual(
+            format_node({"name": "Hello button", "role": 0x2B, "className": "Button"}, event="focus"),
+            "Hello button",
+        )
+        self.assertEqual(
+            format_node({"name": "Sound check box", "role": 0x2C}, event="focus"),
+            "Sound check box",
+        )
+
+    def test_role_still_announced_when_name_differs(self):
+        text = format_node({"name": "Apply all", "role": 0x2B, "states": 0}, event="focus")
+        self.assertEqual(text, "Apply all, push button")
+
+    def test_role_in_name_matching(self):
+        self.assertTrue(role_in_name("Hello button", "push button"))
+        self.assertTrue(role_in_name("Open menu item", "menu item"))
+        self.assertFalse(role_in_name("Apply all", "push button"))
+        self.assertFalse(role_in_name("", "push button"))
+
+    def test_detailed_adds_description_and_shortcut(self):
+        node = {"name": "Save", "role": 0x2B, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
+        text = format_node(node, event="focus", verbosity="detailed")
+        self.assertEqual(text, "Save, push button, Saves the file, Ctrl+S")
+
+    def test_current_line_boundaries(self):
+        node = {"value": "one\ntwo\nthree", "caret": [8]}
+        self.assertEqual(current_line_text(node), "three")
+        node["caret"] = [1]
+        self.assertEqual(current_line_text(node), "one")
+
+    def test_arrow_right_reads_crossed_character(self):
+        node = {"value": "hello", "caret": [3]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=2), "l")
+
+    def test_arrow_left_reads_crossed_character(self):
+        node = {"value": "hello", "caret": [2]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=3), "l")
+
+    def test_arrow_over_space_names_space(self):
+        node = {"value": "a b", "caret": [2]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=1), "space")
+
+    def test_line_jump_still_reads_line(self):
+        node = {"value": "one\ntwo", "caret": [4]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=1), "two")
+
+    def test_shift_arrow_announces_selection(self):
+        node = {"value": "hello", "caret": [2, 5]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=2), "llo selected")
+
+    def test_crossed_newline_stays_silent(self):
+        node = {"value": "ab\ncd", "caret": [3]}
+        self.assertEqual(format_node(node, event="caret", prev_caret=2), "")
+
+
+class ExtensionTests(unittest.TestCase):
+    def setUp(self):
+        self.ext = WineBridge()
+
+    def test_metadata(self):
+        self.assertEqual(WineBridge.GROUP_LABEL, "Wine Bridge")
+        self.assertIn("Wine", WineBridge.DESCRIPTION)
+        self.assertTrue(WineBridge.VERSION)
+        self.assertTrue(WineBridge.AUTHOR)
+
+    def test_commands(self):
+        commands = self.ext._get_commands()
+        names = [cmd.get_name() for cmd in commands]
+        self.assertEqual(
+            names,
+            ["toggle_wine_bridge", "report_wine_bridge_status", "refresh_wine_focus"],
+        )
+        for cmd in commands:
+            self.assertEqual(cmd.get_group_label(), "Wine Bridge")
+            self.assertTrue(cmd.get_description())
+            self.assertIsNotNone(cmd._desktop_keybinding)
+            self.assertIsNotNone(cmd._laptop_keybinding)
+
+    def test_preferences_keys(self):
+        keys = [pref.key for pref in self.ext.get_preferences()]
+        self.assertEqual(
+            keys,
+            [
+                "",
+                "enabled",
+                "x11-watcher",
+                "speech-events",
+                "braille-events",
+                "announce-typed-characters",
+                "launch-agents",
+                "verbosity",
+                "default-wine-prefix",
+            ],
+        )
+
+    def test_controller_speak_event(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext._on_wine_event("/prefix", {"event": "controllerSpeak", "text": "hello from wine"})
+        self.assertEqual(_speak_log(self.ext), ["hello from wine"])
+
+    def test_controller_braille_event(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext._on_wine_event("/prefix", {"event": "controllerBraille", "text": "braille line"})
+        self.assertEqual(_braille_log(self.ext), ["braille line"])
+
+    def test_controller_cancel_event(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext._on_wine_event("/prefix", {"event": "controllerCancel"})
+        self.assertEqual(_execute_log(self.ext), [("SpeechManager", "InterruptSpeech")])
+
+    def test_events_from_inactive_prefix_are_dropped(self):
+        self.ext._active_prefix = "/other"
+        self.ext._on_wine_event("/prefix", {"event": "controllerSpeak", "text": "ignored"})
+        self.assertEqual(_speak_log(self.ext), [])
+
+    def test_focus_event_presentation_and_tracking(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": node})
+        self.assertEqual(_speak_log(self.ext), ["OK, push button"])
+        self.assertEqual(self.ext._last_focus_node, node)
+
+    def test_duplicate_focus_event_is_spoken_once(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        # The focus-bit state change right after focus reads the same text.
+        self.ext._on_wine_event("/prefix", {"event": "stateChange", "node": dict(node)})
+        self.assertEqual(_speak_log(self.ext), ["OK, push button"])
+
+    def test_next_button_still_spoken(self):
+        self.ext._active_prefix = "/prefix"
+        first = {"hwnd": "0x1", "name": "OK", "role": 0x2B, "className": "Button"}
+        second = {"hwnd": "0x2", "name": "Cancel", "role": 0x2B, "className": "Button"}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": first})
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": second})
+        self.assertEqual(_speak_log(self.ext), ["OK, push button", "Cancel, push button"])
+
+    def test_refresh_force_repeats_announcement(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        self.ext._present_node("focus", dict(node), force=True)
+        self.assertEqual(_speak_log(self.ext), ["OK, push button", "OK, push button"])
+
+    def test_controller_speak_is_passed_through_verbatim(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext._on_wine_event("/prefix", {"event": "controllerSpeak", "text": "hello button focused"})
+        self.assertEqual(_speak_log(self.ext), ["hello button focused"])
+
+    def test_typed_character_requires_wine_focus(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "a"})
+        self.assertEqual(_speak_log(self.ext), [])
+        self.ext._last_focus_node = {"hwnd": "0x1"}
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "a"})
+        self.assertEqual(_speak_log(self.ext), ["a"])
+
+    def test_enter_press_stays_silent(self):
+        # Pressing Enter in a Wine edit field hands "\r" to the hook; echoing
+        # it only makes Orca say "carriage return"/"line feed". The caret
+        # event reads the new line instead, so Enter must say nothing.
+        self.ext._active_prefix = "/prefix"
+        self.ext._last_focus_node = {"hwnd": "0x1"}
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "\r"})
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "\n"})
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "\t"})
+        self.assertEqual(_speak_log(self.ext), [])
+        # printable characters keep echoing
+        self.ext._on_wine_event("/prefix", {"event": "typedCharacter", "ch": "a"})
+        self.assertEqual(_speak_log(self.ext), ["a"])
+
+    def test_first_arrow_after_focus_reads_character(self):
+        # The focus event seeds the caret tracker, so the very first Right
+        # press already reads the crossed character instead of the line.
+        self.ext._active_prefix = "/prefix"
+        base = {"hwnd": "0x1", "idChild": 0, "itemHandle": "0x0", "className": "Edit"}
+        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2A, states=0))
+        self.ext._present_event_text("caret", dict(base, value="hello", caret=[3, 3]))
+        self.assertEqual(_speak_log(self.ext), ["hello, edit field", "l"])
+
+    def test_repeated_character_reads_are_not_suppressed(self):
+        # Arrowing over the "ll" in "hello" must say "l" twice: the dedupe
+        # that collapses double focus announcements must not touch caret reads.
+        self.ext._active_prefix = "/prefix"
+        base = {"hwnd": "0x1", "idChild": 0, "itemHandle": "0x0", "className": "Edit"}
+        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2A, states=0))
+        self.ext._present_event_text("caret", dict(base, value="hello", caret=[3, 3]))
+        self.ext._present_event_text("caret", dict(base, value="hello", caret=[4, 4]))
+        self.assertEqual(_speak_log(self.ext), ["hello, edit field", "l", "l"])
+
+    def test_speech_events_can_be_disabled(self):
+        self.ext._active_prefix = "/prefix"
+        self.ext.settings.set("speech-events", False)
+        self.ext.settings.set("braille-events", False)
+        node = {"name": "OK", "role": 0x2B}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": node})
+        self.assertEqual(_speak_log(self.ext), [])
+        self.assertEqual(_braille_log(self.ext), [])
+
+    def test_value_change_updates_tracked_focus(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"hwnd": "0x1", "idChild": 0, "itemHandle": "0x0", "value": "abc"}
+        self.ext._last_focus_node = dict(node)
+        self.ext._on_wine_event("/prefix", {"event": "valueChange", "node": node})
+        self.assertEqual(_speak_log(self.ext), ["abc"])
+        self.assertEqual(self.ext._last_focus_node, node)
+
+    def test_toggle_bridge(self):
+        self.ext.toggle_bridge()
+        self.assertTrue(self.ext._bridging_active)
+        self.assertTrue(self.ext.settings.get("enabled"))
+        self.ext.toggle_bridge()
+        self.assertFalse(self.ext._bridging_active)
+        self.assertFalse(self.ext.settings.get("enabled"))
+
+    def test_stop_bridging_is_idempotent(self):
+        self.ext._stop_bridging()
+        self.assertFalse(self.ext._bridging_active)
+        self.ext._stop_bridging()
+
+
+class DeployLayoutTests(unittest.TestCase):
+    """WoW64 deployment: one SAPI name for both views, stale names removed,
+    the 32-bit hook host shipped into syswow64."""
+
+    def setUp(self):
+        import tempfile
+
+        import wine_bridge
+
+        self.wb = wine_bridge
+        self.tmpdir = tempfile.mkdtemp(prefix="winebridge-deploy-")
+        self.dummy = {}
+        for name in (
+            "_CTRL64_DLL", "_CTRL32_DLL", "_SAPI64_DLL", "_SAPI32_DLL",
+            "_HOOK64_DLL", "_HOOK32_DLL", "_HOOK32_HOST_EXE",
+        ):
+            path = os.path.join(self.tmpdir, name + ".bin")
+            with open(path, "wb") as fh:
+                fh.write(b"payload-" + name.encode())
+            self.dummy[name] = path
+        self._orig = {name: getattr(wine_bridge, name) for name in self.dummy}
+        for name, path in self.dummy.items():
+            setattr(wine_bridge, name, path)
+        self._popen_calls = []
+        self._orig_popen = wine_bridge.subprocess.Popen
+        wine_bridge.subprocess.Popen = self._record_popen
+
+    def tearDown(self):
+        self.wb.subprocess.Popen = self._orig_popen
+        for name, path in self._orig.items():
+            setattr(self.wb, name, path)
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _record_popen(self, cmd, *args, **kwargs):
+        self._popen_calls.append(cmd)
+        class _Fake:
+            def poll(self):
+                return 0
+        return _Fake()
+
+    def _make_prefix(self, with_syswow_regsvr=False):
+        prefix = os.path.join(self.tmpdir, "prefix")
+        for d in ("system32", "syswow64"):
+            os.makedirs(os.path.join(prefix, "drive_c", "windows", d), exist_ok=True)
+        if with_syswow_regsvr:
+            with open(os.path.join(prefix, "drive_c", "windows", "syswow64", "regsvr32.exe"), "wb") as fh:
+                fh.write(b"MZ")
+        return prefix
+
+    def test_sapi_deploys_one_name_into_both_views(self):
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+        syswow = os.path.join(prefix, "drive_c", "windows", "syswow64")
+        self.assertTrue(os.path.isfile(os.path.join(sys32, "wine-sapi-tts.dll")))
+        self.assertTrue(os.path.isfile(os.path.join(syswow, "wine-sapi-tts.dll")))
+        with open(os.path.join(sys32, "wine-sapi-tts.dll"), "rb") as fh:
+            self.assertEqual(fh.read(), b"payload-_SAPI64_DLL")
+        with open(os.path.join(syswow, "wine-sapi-tts.dll"), "rb") as fh:
+            self.assertEqual(fh.read(), b"payload-_SAPI32_DLL")
+
+    def test_stale_sapi_names_are_removed(self):
+        prefix = self._make_prefix()
+        sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+        syswow = os.path.join(prefix, "drive_c", "windows", "syswow64")
+        stale = [
+            os.path.join(sys32, "wine-sapi-tts64.dll"),
+            os.path.join(sys32, "wine-sapi-tts32.dll"),
+            os.path.join(syswow, "wine-sapi-tts64.dll"),
+            os.path.join(syswow, "wine-sapi-tts32.dll"),
+        ]
+        for path in stale:
+            with open(path, "wb") as fh:
+                fh.write(b"old")
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        for path in stale:
+            self.assertFalse(os.path.exists(path))
+
+    def test_regsvr32_targets_the_system32_path(self):
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(len(self._popen_calls), 1)
+        cmd = self._popen_calls[0]
+        self.assertIn("C:\\windows\\system32\\wine-sapi-tts.dll", cmd)
+        self.assertNotIn("wine-sapi-tts64.dll", " ".join(cmd))
+        self.assertNotIn("wine-sapi-tts32.dll", " ".join(cmd))
+
+    def test_syswow_regsvr32_runs_when_present(self):
+        prefix = self._make_prefix(with_syswow_regsvr=True)
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(len(self._popen_calls), 2)
+        self.assertIn("C:\\windows\\syswow64\\regsvr32.exe", self._popen_calls[1])
+        self.assertIn("C:\\windows\\system32\\wine-sapi-tts.dll", self._popen_calls[1])
+
+    def test_hook32_host_ships_into_syswow64(self):
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        host = os.path.join(prefix, "drive_c", "windows", "syswow64", "wine-a11y-hook32.exe")
+        self.assertTrue(os.path.isfile(host))
+        with open(host, "rb") as fh:
+            self.assertEqual(fh.read(), b"payload-_HOOK32_HOST_EXE")
+
+    def test_no_registration_without_changes(self):
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self._popen_calls.clear()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(self._popen_calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

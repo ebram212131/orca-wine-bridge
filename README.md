@@ -1,0 +1,188 @@
+# Orca Wine Bridge (`wine_bridge`)
+
+**Wine/Proton accessibility bridge for the [Orca screen reader](https://orca.gnome.org), built as an Orca 51 user extension.**
+
+This is a port of the [`linda-wine-bridge`](https://github.com/ashu-choudhury/linda-wine-bridge) NVDA add-on (written for the Linda screen reader) to the **Orca 51 user-extension API** (`docs/user-extensions.md` in the Orca source tree). Whenever you focus a Wine or Proton window on Linux, the extension automatically starts a lightweight accessibility bridge inside that prefix and translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech calls into native Orca speech and braille.
+
+> **Linux only.** Do not install this on Windows, and do not install the original Linda add-on and this extension side by side expecting both to work at once — they are alternative front-ends for the same bridge protocol (this port uses `orca-wine-*.sock` instead of `linda-wine-*.sock`).
+
+## Capabilities
+
+Same as the original add-on:
+
+- **Zero-configuration detection** of focused Wine/Proton windows on X11 and XWayland (Wine under Wayland sessions runs through XWayland by default), with `WINEPREFIX` inspection via `/proc`.
+- **Standard Windows controls**: buttons, checkboxes, radio buttons, edit/rich-edit fields, combo boxes, list views, tree views, tab controls, sliders, progress bars, spin buttons, status bars, links, and dialogs.
+- **Menus, caret & typed-character echo**: menu bar/context menu tracking, character-by-character reading of Left/Right arrow moves in edit controls (with line reads for bigger jumps), and typed-character echo (`WM_CHAR`).
+- **32-bit & 64-bit support**: deploys both WoW64 and 64-bit DLLs into the prefix (`syswow64` / `system32`), launches a 32-bit hook host on WoW64 prefixes, and registers the SAPI engine once for both bitnesses (see *SAPI 5 on WoW64* below).
+- **NVDA Controller Client** (`nvdaControllerClient32/64.dll`): audio games using the NVDA Controller protocol speak and output braille directly through Orca. The agent also carries the BlindGameTalk stand-in behaviour — the hidden `wxWindowClassNR`/"NVDA" window and the system screen-reader flag that Tolk/SRAL-style engines probe for — so those engines trust the controller.
+- **UIA notification backend** (`wine-uia-proxy32/64.dll`, installed as the prefix's `uiautomationcore.dll`): programs that announce through UI Automation — **Prism** among them — have their `UiaRaiseNotificationEvent` text, live-region changes and system alerts spoken by Orca, with the interruption semantics each notification asks for. The proxy also mends Wine's `RpcMgmtInqIfIds`/`RpcIfIdVectorFree` stubs in-process, so Prism 0.18.2+ can discover the NVDA controller interfaces and enable its NVDA backend at all.
+- **SAPI 5 speech forwarding** (`wine-sapi-tts.dll`, same name in `system32`/`syswow64`): registers a SAPI 5 `ISpTTSEngine` COM voice inside the prefix so Windows apps using SAPI 5 speak through Orca.
+- **Local socket IPC only**: per-prefix Linux `AF_UNIX` socket (`$XDG_RUNTIME_DIR/orca-wine-*.sock`) — no TCP/UDP ports.
+
+## Requirements
+
+- **Orca 51.0 or later** (the first version with the user-extension API).
+- Linux with **Wine** (or Proton/Steam/Lutris/Heroic prefixes), `xprop` (in `x11-utils` / `xorg-xprop`).
+
+## Installation
+
+### From the release package
+
+1. Download `orca-wine-bridge.zip` from the [Releases](../../releases/latest) page.
+2. Unzip it into the Orca extensions folder:
+   ```sh
+   unzip orca-wine-bridge.zip -d ~/.local/share/orca/extensions/
+   ```
+3. Approve the extension (Orca 51 requires explicit user approval for security):
+   ```sh
+   orca --approve-extension wine_bridge
+   ```
+   Alternatively, open Orca Preferences → **User Extensions** and approve `wine_bridge` there (this is the recommended way, and it also lets you enable/disable it later).
+4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."**
+
+### From source
+
+```sh
+./install.sh          # copies extension/wine_bridge into ~/.local/share/orca/extensions and approves it
+```
+
+Or build everything (requires `gcc-mingw-w64-x86-64`, `gcc-mingw-w64-i686`, `zip`):
+
+```sh
+./build.sh build      # compile 64-bit, 32-bit, and Linux binaries
+./build.sh install    # install into ~/.local/share/orca/extensions/wine_bridge and approve
+./build.sh test       # unit tests; plus Wine end-to-end tests when wine + xvfb-run are available
+./build.sh package    # create orca-wine-bridge.zip
+./build.sh clean
+```
+
+If you change anything inside `extension/wine_bridge/`, Orca will detect the new SHA256 hash and ask you to re-approve the extension.
+
+Portable/relocated mingw toolchains (for example the Debian `gcc-mingw-w64-*`
+`.deb` packages extracted without root) bake in an unreachable default
+sysroot. Point the build at their target directories explicitly:
+
+```sh
+MINGW_SYSROOT_64=<prefix>/usr/x86_64-w64-mingw32 \
+MINGW_SYSROOT_32=<prefix>/usr/i686-w64-mingw32 \
+./build.sh build
+```
+
+On a normal distro install no environment variables are needed.
+
+## Announcements read like Orca's own
+
+Wine/Proton controls announced through the bridge's MSAA/UIA events follow Orca's focus style:
+
+- **Never "focused".** The control that gains focus is announced as "name, role" ("OK, push button") — the way Orca reads native controls. The focus bit travels on every focused node and on the state change it raises, so the word is filtered everywhere, and the agent swallows state changes that only move the focus bit (those are the focus story told twice).
+- **No double role.** Programs that name their controls "Hello button" or "Sound check box" are read once — "Hello button" — not "Hello button, push button".
+- **No re-reading of the next button.** Tabbing used to read the old control again (its focus bit dropped) and the new one twice; identical announcements within a moment are collapsed, while genuinely different controls still each get their one announcement. The `refresh_wine_focus` command always announces.
+
+Text that Prism and the other controller clients compose themselves ("controllerSpeak") is the program's own wording and passes through untouched.
+
+## The NVDA stand-in window (BlindGameTalk behaviour)
+
+Programs that speak through NVDA do not always call the controller RPC right away: Tolk, SRAL and several engines first probe for NVDA itself — `FindWindow(L"wxWindowClassNR", L"NVDA")` — and read the system screen-reader flag, and skip speech when neither is there. While the bridge runs, the agent keeps a hidden, never-shown top-level window with exactly that class and title (a message-only window would be invisible to `FindWindow`, so it is a real top-level window, `WS_EX_TOOLWINDOW`, zero-size — the way the BlindGameTalk stand-in does it) and sets `SPI_SETSCREENREADER` for its lifetime, clearing both on shutdown. The controller RPC additionally listens on all three endpoint names NVDA-style clients derive: `NvdaCtlr.<session>.<desktop>`, `NvdaCtlr.<session>.Default`, and the bare `NvdaCtlr`.
+
+## Character-by-character reading and WoW64
+
+- **Arrow reads.** Left/Right (and any pure navigation key) poll the focused edit control shortly after the key, comparing `EM_GETSEL` offsets; a one-position move reads the single crossed character ("l", "space", "star"), a bigger jump reads the line the caret landed on, and a shifted move reads the selection. Because Wine delivers key messages and cross-process answers with noticeable latency, the agent keeps polling (~200 ms) until the caret actually moved before giving up — the first poll no longer races the caret move. Space/Tab/Enter stay silent there (the typed-character echo covers Space; Enter is deliberately silent; Tab moving focus is announced by the focus event).
+- **WoW64 hooking.** 64-bit hook DLLs never load into 32-bit processes, so on prefixes with `syswow64` the agent launches `wine-a11y-hook32.exe` (a 32-bit host that installs `wine-a11y-hook32.dll` into 32-bit applications) and ties it to its own lifetime with a kill-on-close job object. Without it, 32-bit games would get no typed-character echo, no caret reads, and no menu reads at all.
+
+## SAPI 5 on WoW64
+
+Wine shares the registry between bitnesses (server-side `Software\Classes` is a Wow64 *shared* key) and redirects every `system32` path a 32-bit process touches to `syswow64` — the same mechanism Windows uses for its own DLLs. The SAPI engine therefore ships under **one name** (`wine-sapi-tts.dll`) in both directories with a single CLSID registration pointing at `C:\windows\system32\wine-sapi-tts.dll`: 64-bit apps load the real `system32` file, 32-bit apps transparently receive the `syswow64` copy through the redirect. Older releases deployed per-bitness names (`wine-sapi-tts64.dll`/`wine-sapi-tts32.dll`); those files and their registrations are cleaned up automatically on the next deploy. Writing `Wow6432Node` keys is deliberately avoided — on Wine, merely creating that subkey flips the whole 32-bit view of `HKLM\Software`.
+
+## The UIA notification backend (Prism support)
+
+Wine's `UiaRaiseNotificationEvent` is a stub that drops events, and Wine has no cross-process UIA event path, so no outside process can hear a program's UIA announcements. The extension therefore deploys an in-process proxy, following the BlindGameTalk layout:
+
+- Wine's own `uiautomationcore.dll` is kept beside the proxy as `wine_bridge_realuia.dll`; the proxy takes its place and forwards every call it does not intercept there (see `wine_uia_proxy.def`). The `native,builtin` DllOverride makes Wine prefer the proxy but fall back to the builtin should the native load ever fail.
+- The proxy intercepts `UiaRaiseNotificationEvent` (notification text; "most recent" processing cancels current speech first, and an empty string with that processing is how clients say "stop"), `UiaRaiseAutomationEvent` for live-region changes and system alerts (their text lives in the element's name), and `UiaClientsAreListening` (true while the bridge runs, so programs that only raise events for a listening client raise them).
+- Because `prism.dll` imports `uiautomationcore.dll`, the proxy is loaded inside every process that uses Prism — before Prism's own code runs — and patches Wine's `RpcMgmtInqIfIds`/`RpcIfIdVectorFree` stubs for the `NvdaCtlr` endpoint, which is exactly the check Prism (0.18.2+) performs before enabling its NVDA backend. With the bridge's NVDA Controller RPC server answering, Prism's strings then reach Orca untouched.
+- Deployment is skipped safely when Wine has no `uiautomationcore.dll` to mirror in a directory.
+
+## Commands
+
+All commands appear in Orca Preferences → Keybindings under the **Wine Bridge** group. Default bindings (they are left unbound if they conflict with something you use — rebind them in preferences):
+
+| Command | Default key | Action |
+| --- | --- | --- |
+| `toggle_wine_bridge` | Orca+Shift+W | Enables/disables the bridge (the choice is remembered in Orca's active profile). |
+| `report_wine_bridge_status` | Orca+Shift+B | Announces bridge state, agent connections, agent version, active prefix, and whether the focused window is Wine. |
+| `refresh_wine_focus` | Orca+Shift+F | Re-reads the focused control from the agent and announces it again. |
+
+## Settings
+
+Open **Orca Preferences → User Extensions → Wine Bridge → Settings** (Orca's generated dialog). Settings are stored per profile in dconf under
+`/org/gnome/orca/default/extensions/wine-bridge/settings`, e.g.:
+
+```sh
+dconf read /org/gnome/orca/default/extensions/wine-bridge/settings
+dconf write /org/gnome/orca/default/extensions/wine-bridge/settings \
+  "{'verbosity': <'detailed'>, 'announce-typed-characters': <false>}"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Start detection automatically when Orca starts. |
+| `x11-watcher` | `true` | Use the `xprop -root -spy` active-window watcher. |
+| `speech-events` | `true` | Speak Wine application events. |
+| `braille-events` | `true` | Display Wine application events on the braille display. |
+| `announce-typed-characters` | `true` | Echo characters typed in Wine edit fields. |
+| `launch-agents` | `true` | Allow launching/updating bridge agents in Wine prefixes. When off, the extension only attaches to already-running agents. |
+| `verbosity` | `"brief"` | `"brief"` or `"detailed"` (detailed adds descriptions, shortcuts, selection sizes, and focusability). |
+| `default-wine-prefix` | `"~/.wine"` | Prefix used when `WINEPREFIX` cannot be discovered from the focused process. |
+
+The environment variable `ORCA_WINE_BRIDGE_SOCK` overrides the socket path completely.
+
+## How the port differs from the Linda/NVDA add-on
+
+The bridge agent binaries (`wine-a11y-bridge.exe`, `wine-a11y-sock`, the NVDA Controller and SAPI 5 DLLs, and the hook DLLs) are **unchanged** — they are built from the same `wine-agent/` C sources. What was rewritten is the screen-reader side:
+
+| Linda/NVDA add-on | Orca 51 extension |
+| --- | --- |
+| `globalPlugins/wineBridge` NVDA global plugin | `extension/wine_bridge` Orca package extension (`Extension` subclass in `__init__.py`) |
+| `manifest.ini` metadata | Class metadata (`GROUP_LABEL`, `DESCRIPTION`, `VERSION`, `AUTHOR`, …) shown in the User Extensions page |
+| Add-on Manager install | Copy to `~/.local/share/orca/extensions/wine_bridge` + SHA256 approval (`orca --approve-extension`) |
+| `event_gainFocus` NVDA hook for Wine detection | `xprop -root -spy` watcher thread + initial active-window check; a socket-polling fallback when no X display is available |
+| `queueHandler`/`eventHandler` queuing | All presentation marshalled to Orca's main thread with `GLib.idle_add` |
+| `speech.speakText` / `speech.cancelSpeech` / `braille.handler.message` | `controller.speak_message_internal()`, `controller.execute_command_internal("SpeechManager", "InterruptSpeech")`, `controller.display_message_internal()` |
+| `WineNVDAObject` (fake NVDAObject with roles/states/TextInfo) | `presentation.py`: nodes are formatted into plain text (role/state label maps ported from `objects.py`) and presented via the controller API |
+| Global plugin gestures (layered keys) | Three `KeyboardCommand`s, rebindable in Orca preferences |
+| NVDA add-on settings | `self.settings` + generated preferences dialog (`ExtensionPreference`) |
+| `terminate()` | `on_disabled()` (reload/disable) and `on_shutdown()` (Orca exit) |
+
+Functional differences to be aware of:
+
+- **No object navigation inside Wine windows.** The NVDA add-on injected fake `NVDAObject`s, so NVDA's object navigation worked inside Wine UIs. Orca user extensions deliberately cannot fabricate focus/navigable objects, so Wine content arrives as spoken/brailled text (focus changes, name/value/state changes, caret lines, menu navigation, typed characters). Use `refresh_wine_focus` to re-announce the current control.
+- **Stray AT-SPI focus speech is not suppressed.** The NVDA add-on dropped stray AT-SPI focus events while a Wine window was active; the Orca extension API provides no supported way to do this, so Orca may occasionally announce the desktop frame when nothing has focus.
+- The optional 32-bit hook DLL (`wine-a11y-hook32.dll`) plus its host (`wine-a11y-hook32.exe`) are deployed into `syswow64`, and on WoW64 prefixes the agent launches the host automatically so 32-bit applications get typed-character, navigation, and menu events through the same ring buffer.
+
+## Tests
+
+```sh
+python3 tests/test_extension_unit.py      # runs anywhere; uses the Orca/gi stubs in tests/stubs/
+python3 tests/test_bridge_e2e.py          # requires wine + xvfb-run
+python3 tests/test_expanded_controls.py   # requires wine + xvfb-run
+python3 tests/test_regedit_rig.py         # requires wine + xvfb-run
+python3 tests/test_builtin_apps_rig.py    # requires wine + xvfb-run
+```
+
+`tests/stubs/` contains minimal `orca`/`gi` stubs implementing just the documented Orca 51 extension API surface, so the extension logic can be exercised without a desktop session. The remaining rig tests in the upstream repository (`test_notepad_rig.py`, `test_controller_rig.py`, `test_complex_ui_rig.py`, `test_multiapp_rig.py`) launch a full Linda installation and were not ported.
+
+## Limitations
+
+Same fundamental limits as the original bridge:
+
+- **Linux only**; not compatible with Windows.
+- **Owner-drawn / GPU-only UIs** (DirectX/OpenGL/Vulkan canvases without MSAA, UIA, NVDA Controller, or SAPI 5) cannot be read.
+- **Embedded web views** (Chromium/WebView2/CEF inside Wine) depend on Wine's `uiautomationcore` and may expose incomplete trees.
+- The 32-bit in-process `WH_CALLWNDPROC`/`WH_GETMESSAGE` hook DLL (`wine-a11y-hook.dll`) is 64-bit only, as upstream.
+- Pure-Wayland Wine sessions (with XWayland disabled) are only covered by the socket-polling fallback, which requires an agent to already be running.
+
+## Credits
+
+- Original Linda/NVDA add-on and all Wine-side C code: **[ashu-choudhury](https://github.com/ashu-choudhury/linda-wine-bridge)**.
+- Orca 51 user-extension port: this repository (`wine_bridge` package; `__init__.py`, `presentation.py`, adapted `wine_env.py`).
+- Orca user-extension API by the Orca developers (Joanmarie Diggs / Igalia) — see `docs/user-extensions.md` in the Orca source.

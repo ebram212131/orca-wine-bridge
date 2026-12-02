@@ -1,0 +1,106 @@
+; Exports of Wine's uiautomationcore.dll. Everything is forwarded to Wine's
+; own implementation, installed beside this proxy as wine_bridge_realuia.dll,
+; except the calls the proxy intercepts, implemented in wine_uia_proxy.c:
+;   UiaRaiseNotificationEvent  - notification text spoken through the bridge
+;   UiaRaiseAutomationEvent    - live region / system alert names spoken
+;   UiaClientsAreListening     - true while the bridge is running
+LIBRARY uiautomationcore.dll
+EXPORTS
+        DllCanUnloadNow=wine_bridge_realuia.DllCanUnloadNow PRIVATE
+        DllGetClassObject=wine_bridge_realuia.DllGetClassObject PRIVATE
+        DllRegisterServer=wine_bridge_realuia.DllRegisterServer PRIVATE
+        DllUnregisterServer=wine_bridge_realuia.DllUnregisterServer PRIVATE
+        DockPattern_SetDockPosition=wine_bridge_realuia.DockPattern_SetDockPosition
+        ExpandCollapsePattern_Collapse=wine_bridge_realuia.ExpandCollapsePattern_Collapse
+        ExpandCollapsePattern_Expand=wine_bridge_realuia.ExpandCollapsePattern_Expand
+        GridPattern_GetItem=wine_bridge_realuia.GridPattern_GetItem
+        InvokePattern_Invoke=wine_bridge_realuia.InvokePattern_Invoke
+        ItemContainerPattern_FindItemByProperty=wine_bridge_realuia.ItemContainerPattern_FindItemByProperty
+        LegacyIAccessiblePattern_DoDefaultAction=wine_bridge_realuia.LegacyIAccessiblePattern_DoDefaultAction
+        LegacyIAccessiblePattern_GetIAccessible=wine_bridge_realuia.LegacyIAccessiblePattern_GetIAccessible
+        LegacyIAccessiblePattern_Select=wine_bridge_realuia.LegacyIAccessiblePattern_Select
+        LegacyIAccessiblePattern_SetValue=wine_bridge_realuia.LegacyIAccessiblePattern_SetValue
+        MultipleViewPattern_GetViewName=wine_bridge_realuia.MultipleViewPattern_GetViewName
+        MultipleViewPattern_SetCurrentView=wine_bridge_realuia.MultipleViewPattern_SetCurrentView
+        RangeValuePattern_SetValue=wine_bridge_realuia.RangeValuePattern_SetValue
+        ScrollItemPattern_ScrollIntoView=wine_bridge_realuia.ScrollItemPattern_ScrollIntoView
+        ScrollPattern_Scroll=wine_bridge_realuia.ScrollPattern_Scroll
+        ScrollPattern_SetScrollPercent=wine_bridge_realuia.ScrollPattern_SetScrollPercent
+        SelectionItemPattern_AddToSelection=wine_bridge_realuia.SelectionItemPattern_AddToSelection
+        SelectionItemPattern_RemoveFromSelection=wine_bridge_realuia.SelectionItemPattern_RemoveFromSelection
+        SelectionItemPattern_Select=wine_bridge_realuia.SelectionItemPattern_Select
+        SynchronizedInputPattern_Cancel=wine_bridge_realuia.SynchronizedInputPattern_Cancel
+        SynchronizedInputPattern_StartListening=wine_bridge_realuia.SynchronizedInputPattern_StartListening
+        TextPattern_GetSelection=wine_bridge_realuia.TextPattern_GetSelection
+        TextPattern_GetVisibleRanges=wine_bridge_realuia.TextPattern_GetVisibleRanges
+        TextPattern_RangeFromChild=wine_bridge_realuia.TextPattern_RangeFromChild
+        TextPattern_RangeFromPoint=wine_bridge_realuia.TextPattern_RangeFromPoint
+        TextPattern_get_DocumentRange=wine_bridge_realuia.TextPattern_get_DocumentRange
+        TextPattern_get_SupportedTextSelection=wine_bridge_realuia.TextPattern_get_SupportedTextSelection
+        TextRange_AddToSelection=wine_bridge_realuia.TextRange_AddToSelection
+        TextRange_Clone=wine_bridge_realuia.TextRange_Clone
+        TextRange_Compare=wine_bridge_realuia.TextRange_Compare
+        TextRange_CompareEndpoints=wine_bridge_realuia.TextRange_CompareEndpoints
+        TextRange_ExpandToEnclosingUnit=wine_bridge_realuia.TextRange_ExpandToEnclosingUnit
+        TextRange_FindAttribute=wine_bridge_realuia.TextRange_FindAttribute
+        TextRange_FindText=wine_bridge_realuia.TextRange_FindText
+        TextRange_GetAttributeValue=wine_bridge_realuia.TextRange_GetAttributeValue
+        TextRange_GetBoundingRectangles=wine_bridge_realuia.TextRange_GetBoundingRectangles
+        TextRange_GetChildren=wine_bridge_realuia.TextRange_GetChildren
+        TextRange_GetEnclosingElement=wine_bridge_realuia.TextRange_GetEnclosingElement
+        TextRange_GetText=wine_bridge_realuia.TextRange_GetText
+        TextRange_Move=wine_bridge_realuia.TextRange_Move
+        TextRange_MoveEndpointByRange=wine_bridge_realuia.TextRange_MoveEndpointByRange
+        TextRange_MoveEndpointByUnit=wine_bridge_realuia.TextRange_MoveEndpointByUnit
+        TextRange_RemoveFromSelection=wine_bridge_realuia.TextRange_RemoveFromSelection
+        TextRange_ScrollIntoView=wine_bridge_realuia.TextRange_ScrollIntoView
+        TextRange_Select=wine_bridge_realuia.TextRange_Select
+        TogglePattern_Toggle=wine_bridge_realuia.TogglePattern_Toggle
+        TransformPattern_Move=wine_bridge_realuia.TransformPattern_Move
+        TransformPattern_Resize=wine_bridge_realuia.TransformPattern_Resize
+        TransformPattern_Rotate=wine_bridge_realuia.TransformPattern_Rotate
+        UiaAddEvent=wine_bridge_realuia.UiaAddEvent
+        UiaClientsAreListening
+        UiaDisconnectProvider=wine_bridge_realuia.UiaDisconnectProvider
+        UiaEventAddWindow=wine_bridge_realuia.UiaEventAddWindow
+        UiaEventRemoveWindow=wine_bridge_realuia.UiaEventRemoveWindow
+        UiaFind=wine_bridge_realuia.UiaFind
+        UiaGetErrorDescription=wine_bridge_realuia.UiaGetErrorDescription
+        UiaGetPatternProvider=wine_bridge_realuia.UiaGetPatternProvider
+        UiaGetPropertyValue=wine_bridge_realuia.UiaGetPropertyValue
+        UiaGetReservedMixedAttributeValue=wine_bridge_realuia.UiaGetReservedMixedAttributeValue
+        UiaGetReservedNotSupportedValue=wine_bridge_realuia.UiaGetReservedNotSupportedValue
+        UiaGetRootNode=wine_bridge_realuia.UiaGetRootNode
+        UiaGetRuntimeId=wine_bridge_realuia.UiaGetRuntimeId
+        UiaGetUpdatedCache=wine_bridge_realuia.UiaGetUpdatedCache
+        UiaHPatternObjectFromVariant=wine_bridge_realuia.UiaHPatternObjectFromVariant
+        UiaHTextRangeFromVariant=wine_bridge_realuia.UiaHTextRangeFromVariant
+        UiaHUiaNodeFromVariant=wine_bridge_realuia.UiaHUiaNodeFromVariant
+        UiaHasServerSideProvider=wine_bridge_realuia.UiaHasServerSideProvider
+        UiaHostProviderFromHwnd=wine_bridge_realuia.UiaHostProviderFromHwnd
+        UiaLookupId=wine_bridge_realuia.UiaLookupId
+        UiaNavigate=wine_bridge_realuia.UiaNavigate
+        UiaNodeFromFocus=wine_bridge_realuia.UiaNodeFromFocus
+        UiaNodeFromHandle=wine_bridge_realuia.UiaNodeFromHandle
+        UiaNodeFromPoint=wine_bridge_realuia.UiaNodeFromPoint
+        UiaNodeFromProvider=wine_bridge_realuia.UiaNodeFromProvider
+        UiaNodeRelease=wine_bridge_realuia.UiaNodeRelease
+        UiaPatternRelease=wine_bridge_realuia.UiaPatternRelease
+        UiaProviderFromIAccessible=wine_bridge_realuia.UiaProviderFromIAccessible
+        UiaRaiseAsyncContentLoadedEvent=wine_bridge_realuia.UiaRaiseAsyncContentLoadedEvent
+        UiaRaiseAutomationEvent
+        UiaRaiseAutomationPropertyChangedEvent=wine_bridge_realuia.UiaRaiseAutomationPropertyChangedEvent
+        UiaRaiseChangesEvent=wine_bridge_realuia.UiaRaiseChangesEvent
+        UiaRaiseNotificationEvent
+        UiaRaiseStructureChangedEvent=wine_bridge_realuia.UiaRaiseStructureChangedEvent
+        UiaRaiseTextEditTextChangedEvent=wine_bridge_realuia.UiaRaiseTextEditTextChangedEvent
+        UiaRegisterProviderCallback=wine_bridge_realuia.UiaRegisterProviderCallback
+        UiaRemoveEvent=wine_bridge_realuia.UiaRemoveEvent
+        UiaReturnRawElementProvider=wine_bridge_realuia.UiaReturnRawElementProvider
+        UiaSetFocus=wine_bridge_realuia.UiaSetFocus
+        UiaTextRangeRelease=wine_bridge_realuia.UiaTextRangeRelease
+        ValuePattern_SetValue=wine_bridge_realuia.ValuePattern_SetValue
+        VirtualizedItemPattern_Realize=wine_bridge_realuia.VirtualizedItemPattern_Realize
+        WindowPattern_Close=wine_bridge_realuia.WindowPattern_Close
+        WindowPattern_SetWindowVisualState=wine_bridge_realuia.WindowPattern_SetWindowVisualState
+        WindowPattern_WaitForInputIdle=wine_bridge_realuia.WindowPattern_WaitForInputIdle

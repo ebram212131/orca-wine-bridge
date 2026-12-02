@@ -1,0 +1,948 @@
+"""Orca user extension bridging Wine and Proton application accessibility.
+
+Port of the ``wineBridge`` NVDA global plugin from the ``linda-wine-bridge``
+project (https://github.com/ashu-choudhury/linda-wine-bridge) to the Orca 51
+user-extension API.
+
+Whenever a Wine or Proton window becomes active on Linux, the extension
+deploys a lightweight accessibility agent inside that Wine prefix and
+translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech
+calls into native Orca speech and braille.
+
+Everything this extension uses is part of the documented Orca 51
+user-extension API (``docs/user-extensions.md``): the ``Extension`` base
+class, keyboard commands, the controller API, extension settings, and the
+generated preferences dialog. Background threads marshal all presentation
+calls back onto Orca's main thread with ``GLib.idle_add``.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Any
+
+from gi.repository import GLib
+
+from orca import keybindings
+from orca.command import Command, KeyboardCommand
+from orca.extension import Extension, ExtensionPreference
+
+from .bridge_version import BRIDGE_VERSION
+from .client import WineBridgeClient
+from .presentation import format_node
+from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
+
+log = logging.getLogger(__name__)
+
+_AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
+_SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
+_CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dll")
+_CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
+_SAPI64_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts64.dll")
+_SAPI32_DLL = os.path.join(os.path.dirname(__file__), "wine-sapi-tts32.dll")
+_HOOK64_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook.dll")
+_HOOK32_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook32.dll")
+_HOOK32_HOST_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-hook32.exe")
+_UIA64_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy64.dll")
+_UIA32_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy32.dll")
+
+
+def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
+    """Ensure nvdaControllerClient, SAPI5 TTS, and hook DLLs are deployed and registered in the prefix.
+
+    WoW64 layout matters: Wine shares the registry between 32-bit and 64-bit
+    views (server-side Software\\Classes is a Wow64 *shared* key), while the
+    filesystem redirects every system32 path a 32-bit process touches to
+    syswow64 — the same trick Windows uses for its own DLLs. The SAPI engine
+    is therefore deployed under ONE name (wine-sapi-tts.dll) in both
+    directories, and one CLSID registration pointing at
+    C:\\windows\\system32\\wine-sapi-tts.dll serves both bitnesses: 64-bit
+    apps load the real system32 file, 32-bit apps get it transparently
+    redirected to syswow64. Writing Wow6432Node registry keys instead would
+    flip Wine's whole 32-bit view of HKLM\\Software and must be avoided.
+    """
+    targets = [
+        (_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
+        (_CTRL32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvdaControllerClient32.dll")),
+        (_SAPI64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-sapi-tts.dll")),
+        (_SAPI32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-sapi-tts.dll")),
+        (_HOOK64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-a11y-hook.dll")),
+        (_HOOK32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-hook32.dll")),
+        (_HOOK32_HOST_EXE, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-hook32.exe")),
+    ]
+    sapi_updated = False
+    for src, dst in targets:
+        if not os.path.isfile(src):
+            continue
+        dst_dir = os.path.dirname(dst)
+        if not os.path.isdir(dst_dir):
+            continue
+        try:
+            if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
+                shutil.copy2(src, dst)
+                if "wine-sapi-tts" in dst:
+                    sapi_updated = True
+        except OSError:
+            pass
+
+    # Drop the per-bitness names older releases deployed: their registration
+    # pointed at the 64-bit file, which is exactly what left 32-bit SAPI apps
+    # silent on WoW64 prefixes (the engine failed to load there).
+    for dirname in ("system32", "syswow64"):
+        for stale_name in ("wine-sapi-tts64.dll", "wine-sapi-tts32.dll"):
+            stale = os.path.join(wine_prefix, "drive_c", "windows", dirname, stale_name)
+            if os.path.isfile(stale):
+                try:
+                    os.remove(stale)
+                    sapi_updated = True
+                except OSError:
+                    pass
+
+    if sapi_updated:
+        env = os.environ.copy()
+        env["WINEPREFIX"] = wine_prefix
+        reg_cmds = [
+            # Full Windows paths: wine's regsvr32 resolves bare names against
+            # the process CWD, not system32, so the relative form silently
+            # failed on fresh prefixes and left the SAPI voice unregistered.
+            # One registration covers both bitnesses on WoW64: the registry
+            # view is shared and the syswow64 copy carries the same name.
+            [wine_bin, "regsvr32", "/s", "C:\\windows\\system32\\wine-sapi-tts.dll"],
+        ]
+        syswow_regsvr = os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "regsvr32.exe")
+        if os.path.isfile(syswow_regsvr):
+            reg_cmds.append([
+                wine_bin, "C:\\windows\\syswow64\\regsvr32.exe", "/s",
+                "C:\\windows\\system32\\wine-sapi-tts.dll",
+            ])
+        for cmd in reg_cmds:
+            try:
+                subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+
+
+def _is_uia_proxy(path: str) -> bool:
+    """True when the file is our uiautomationcore proxy (it names its forward target)."""
+    try:
+        with open(path, "rb") as fh:
+            return b"wine_bridge_realuia" in fh.read()
+    except OSError:
+        return False
+
+
+def _deploy_uia_proxy_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
+    """Install the UIA notification backend (uiautomationcore proxy) into the prefix.
+
+    Port of the BlindGameTalk install layout: Wine's own uiautomationcore.dll
+    is kept beside the proxy as wine_bridge_realuia.dll (the proxy forwards
+    every call it does not intercept there), the proxy takes its place, and
+    the override "native,builtin" makes Wine prefer the proxy but still fall
+    back to the builtin should the native load ever fail. Programs that use
+    Prism import uiautomationcore.dll, so the proxy lands inside their
+    process — exactly where the notification events are raised — and hands
+    their text to the bridge. Skipped safely when Wine has no
+    uiautomationcore.dll to mirror.
+    """
+    staged = False
+    for src, dirname in ((_UIA64_DLL, "system32"), (_UIA32_DLL, "syswow64")):
+        if not os.path.isfile(src):
+            continue
+        sys_dir = os.path.join(wine_prefix, "drive_c", "windows", dirname)
+        if not os.path.isdir(sys_dir):
+            continue
+        cur = os.path.join(sys_dir, "uiautomationcore.dll")
+        real = os.path.join(sys_dir, "wine_bridge_realuia.dll")
+        if os.path.isfile(cur):
+            if _is_uia_proxy(cur):
+                pass  # ours already; wine_bridge_realuia.dll beside it holds the original
+            else:
+                # Keep Wine's implementation as the forwarding target.
+                try:
+                    if not os.path.exists(real) or os.path.getsize(real) != os.path.getsize(cur):
+                        shutil.copy2(cur, real)
+                except OSError:
+                    continue
+        elif not os.path.isfile(real):
+            continue  # wine has no uiautomationcore.dll here; leave the builtin alone
+        try:
+            if (not os.path.exists(cur) or os.path.getsize(cur) != os.path.getsize(src)
+                    or not _is_uia_proxy(cur)):
+                shutil.copy2(src, cur)
+                staged = True
+        except OSError:
+            pass
+    if staged:
+        env = os.environ.copy()
+        env["WINEPREFIX"] = wine_prefix
+        try:
+            subprocess.Popen(
+                [wine_bin, "reg", "add", r"HKCU\Software\Wine\DllOverrides",
+                 "/v", "uiautomationcore", "/d", "native,builtin", "/f"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+
+def _get_x11_active_window_info() -> tuple[str | None, int, str]:
+    """Return (window_id_hex, pid, wm_class) of the active X11/XWayland window via xprop."""
+    if not os.environ.get("DISPLAY") or not shutil.which("xprop"):
+        return (None, 0, "")
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return (None, 0, "")
+    if "window id #" not in out:
+        return (None, 0, "")
+    wid = out.split("window id #", 1)[1].strip().split()[0].rstrip(",")
+    if not wid or wid == "0x0":
+        return (None, 0, "")
+
+    pid = 0
+    wm_class = ""
+    try:
+        props = subprocess.check_output(
+            ["xprop", "-id", wid, "_NET_WM_PID", "WM_CLASS"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).decode("utf-8", "replace")
+        for line in props.splitlines():
+            if line.startswith("_NET_WM_PID") and "=" in line:
+                try:
+                    pid = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("WM_CLASS") and "=" in line:
+                wm_class = line.split("=", 1)[1].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (wid, pid, wm_class)
+
+
+def _is_x11_wine_window(pid: int, wm_class: str) -> bool:
+    if pid > 0 and is_wine_process(pid, wm_class):
+        return True
+    lower_cls = wm_class.lower()
+    return '"wine"' in lower_cls or ".exe" in lower_cls
+
+
+class WineBridge(Extension):
+    """Detects focused Wine windows, launches wine-a11y-bridge.exe, and relays events to Orca."""
+
+    GROUP_LABEL = "Wine Bridge"
+    DESCRIPTION = (
+        "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
+        "applications to Orca speech and braille."
+    )
+    VERSION = "0.3.1"
+    AUTHOR = "ashu-choudhury (original Linda add-on)"
+    ORGANIZATION = "linda-wine-bridge project"
+    COPYRIGHT = "2026 ashu-choudhury"
+    WEBSITE = "https://github.com/ashu-choudhury/linda-wine-bridge"
+
+    def __init__(self) -> None:
+        self._clients: dict[str, WineBridgeClient] = {}
+        self._procs: dict[str, subprocess.Popen] = {}
+        self._active_prefix: str | None = None
+        self._active_linux_pid: int = 0
+        self._last_wid: str | None = None
+        self._last_focus_node: dict[str, Any] | None = None
+        self._last_caret: dict[str, int] = {}  # node key -> caret offset, for arrow char reads
+        self._last_spoken_text: str = ""
+        self._last_spoken_at: float = 0.0
+        self._stop_event = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        self._spy_proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._bridging_active = False
+        super().__init__()
+        log.info("WineBridge: extension initialized (agent=%s, version=%s)", _AGENT_EXE, BRIDGE_VERSION)
+
+    # ------------------------------------------------------------------
+    # Lifecycle hooks
+    # ------------------------------------------------------------------
+
+    def on_ready(self) -> None:
+        """Start the watcher once Orca is ready for normal operation."""
+        if self.settings.get("enabled", default=True):
+            self._start_bridging()
+            self.controller.present_message_internal("Wine accessibility bridge active.")
+
+    def on_enabled(self) -> None:
+        if self.settings.get("enabled", default=True):
+            self._start_bridging()
+
+    def on_disabled(self) -> None:
+        self._stop_bridging()
+        self.controller.present_message_internal("Wine accessibility bridge disabled.")
+
+    def on_shutdown(self) -> None:
+        self._stop_bridging()
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    def _get_commands(self) -> list[Command]:
+        return [
+            KeyboardCommand(
+                "toggle_wine_bridge",
+                self.toggle_bridge,
+                self.GROUP_LABEL,
+                "Toggles the Wine/Proton accessibility bridge on and off",
+                desktop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+            ),
+            KeyboardCommand(
+                "report_wine_bridge_status",
+                self.report_status,
+                self.GROUP_LABEL,
+                "Reports the status of the Wine accessibility bridge",
+                desktop_keybinding=keybindings.KeyBinding("b", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("b", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+            ),
+            KeyboardCommand(
+                "refresh_wine_focus",
+                self.refresh_focus,
+                self.GROUP_LABEL,
+                "Re-announces the focused control in the Wine application",
+                desktop_keybinding=keybindings.KeyBinding("f", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("f", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+            ),
+        ]
+
+    def toggle_bridge(self) -> bool:
+        if self._bridging_active:
+            self._stop_bridging()
+            self.settings.set("enabled", False)
+            self.controller.present_message_internal("Wine accessibility bridge disabled.")
+        else:
+            self._start_bridging()
+            self.settings.set("enabled", True)
+            self.controller.present_message_internal("Wine accessibility bridge enabled.")
+        return True
+
+    def report_status(self) -> bool:
+        clients = sum(1 for client in self._clients.values() if client.connected)
+        parts = [
+            "Wine bridge " + ("active" if self._bridging_active else "inactive"),
+            f"{clients} agent connection(s)",
+            f"agent version {BRIDGE_VERSION}",
+        ]
+        if self._active_prefix:
+            parts.append(f"active prefix {self._active_prefix}")
+        if os.environ.get("DISPLAY") and shutil.which("xprop"):
+            parts.append("X11 window detection available")
+        else:
+            parts.append("X11 window detection unavailable, socket polling only")
+        wid, pid, wm_class = _get_x11_active_window_info()
+        if wid:
+            parts.append("focused window is " + ("Wine" if _is_x11_wine_window(pid, wm_class) else "not Wine"))
+        self.controller.present_message_internal(". ".join(parts) + ".")
+        return True
+
+    def refresh_focus(self) -> bool:
+        client = self._clients.get(self._active_prefix or "")
+        if client is None or not client.connected:
+            client = next((c for c in self._clients.values() if c.connected), None)
+        if client is None:
+            self.controller.present_message_internal("Wine bridge has no active agent connection.")
+            return True
+        node = client.get_focus()
+        if node:
+            self._present_node("focus", node, force=True)
+        else:
+            self.controller.present_message_internal("Wine bridge could not read the focused control.")
+        return True
+
+    # ------------------------------------------------------------------
+    # Preferences
+    # ------------------------------------------------------------------
+
+    def get_preferences(self) -> list[ExtensionPreference]:
+        return [
+            ExtensionPreference.info(
+                "Bridges MSAA, UI Automation, NVDA Controller, and SAPI 5 speech from Wine and "
+                "Proton applications into Orca speech and braille.",
+            ),
+            ExtensionPreference.boolean(
+                "enabled",
+                "Automatically detect Wine and Proton windows when Orca starts",
+                True,
+            ),
+            ExtensionPreference.boolean(
+                "x11-watcher",
+                "Use the X11 active-window watcher (also covers XWayland)",
+                True,
+            ),
+            ExtensionPreference.boolean(
+                "speech-events",
+                "Speak Wine application events",
+                True,
+            ),
+            ExtensionPreference.boolean(
+                "braille-events",
+                "Display Wine application events on the braille display",
+                True,
+            ),
+            ExtensionPreference.boolean(
+                "announce-typed-characters",
+                "Echo characters typed in Wine edit fields",
+                True,
+            ),
+            ExtensionPreference.boolean(
+                "launch-agents",
+                "Allow launching bridge agents inside Wine prefixes",
+                True,
+            ),
+            ExtensionPreference.enum(
+                "verbosity",
+                "Event verbosity",
+                (("brief", "Brief"), ("detailed", "Detailed")),
+                "brief",
+            ),
+            ExtensionPreference.path(
+                "default-wine-prefix",
+                "Default Wine prefix, used when it cannot be detected",
+                "~/.wine",
+                directory=True,
+            ),
+        ]
+
+    def _verbosity(self) -> str:
+        return str(self.settings.get("verbosity", default="brief"))
+
+    # ------------------------------------------------------------------
+    # Bridging start/stop
+    # ------------------------------------------------------------------
+
+    def _start_bridging(self) -> None:
+        with self._lock:
+            if self._bridging_active:
+                return
+            self._stop_event.clear()
+            self._bridging_active = True
+        self._watcher_thread = threading.Thread(
+            target=self._watch_foreground_loop,
+            name="WineBridgeWatcher",
+            daemon=True,
+        )
+        self._watcher_thread.start()
+        log.info("WineBridge: watcher started")
+
+    def _stop_bridging(self) -> None:
+        with self._lock:
+            if not self._bridging_active:
+                return
+            self._bridging_active = False
+        self._stop_event.set()
+        spy = self._spy_proc
+        if spy is not None and spy.poll() is None:
+            try:
+                spy.terminate()
+            except OSError:
+                pass
+        self._spy_proc = None
+        for client in self._clients.values():
+            client.close()
+        self._clients.clear()
+        for proc in self._procs.values():
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        self._procs.clear()
+        self._active_prefix = None
+        self._active_linux_pid = 0
+        self._last_focus_node = None
+        self._last_wid = None
+        log.info("WineBridge: watcher stopped")
+
+    # ------------------------------------------------------------------
+    # Focus detection
+    # ------------------------------------------------------------------
+
+    def _watch_foreground_loop(self) -> None:
+        wid, _pid, _cls = _get_x11_active_window_info()
+        if wid:
+            self._handle_active_wid(wid)
+        while not self._stop_event.is_set():
+            if (
+                os.environ.get("DISPLAY")
+                and shutil.which("xprop")
+                and self.settings.get("x11-watcher", default=True)
+            ):
+                self._run_xprop_spy()
+                self._stop_event.wait(0.25)
+            else:
+                self._poll_known_socks()
+                self._stop_event.wait(3.0)
+
+    def _run_xprop_spy(self) -> None:
+        try:
+            self._spy_proc = subprocess.Popen(
+                ["xprop", "-root", "-spy", "_NET_ACTIVE_WINDOW"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            assert self._spy_proc.stdout is not None
+            for raw_line in self._spy_proc.stdout:
+                if self._stop_event.is_set():
+                    break
+                line = raw_line.decode("utf-8", "replace")
+                if "window id #" in line:
+                    wid = line.split("window id #", 1)[1].strip().split()[0].rstrip(",")
+                    self._handle_active_wid(wid)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            log.warning("WineBridge: xprop -spy error: %s", error)
+        finally:
+            if self._spy_proc is not None and self._spy_proc.poll() is None:
+                try:
+                    self._spy_proc.terminate()
+                except OSError:
+                    pass
+            self._spy_proc = None
+
+    def _poll_known_socks(self) -> None:
+        """Fallback for sessions without xprop: attach to any running bridge socket."""
+        candidates: list[str] = []
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime_dir and os.path.isdir(runtime_dir):
+            try:
+                candidates = [
+                    os.path.join(runtime_dir, name)
+                    for name in os.listdir(runtime_dir)
+                    if name.startswith("orca-wine-") and name.endswith(".sock")
+                ]
+            except OSError:
+                pass
+        default_prefix = self.settings.get("default-wine-prefix", default="~/.wine")
+        candidates.append(sock_for_prefix(os.path.expanduser(str(default_prefix))))
+        for path in candidates:
+            if self._stop_event.is_set():
+                return
+            if any(getattr(c, "sock_path", None) == path for c in self._clients.values()):
+                continue
+            if not os.path.exists(path):
+                continue
+            info = WineProcessInfo(
+                pid=0,
+                wine_prefix=path,
+                display=None,
+                wayland_display=None,
+                wine_bin=shutil.which("wine") or "/usr/bin/wine",
+                sock_path=path,
+            )
+            client = self._ensure_client(info, launch=False)
+            if client is not None:
+                self._active_prefix = path
+                self._active_linux_pid = 0
+                log.info("WineBridge: attached to existing agent socket %s", path)
+                node = client.get_focus()
+                if node:
+                    self._present_node("focus", node)
+
+    def _handle_active_wid(self, wid: str | None) -> None:
+        if not wid or wid == "0x0":
+            return
+        pid = 0
+        wm_class = ""
+        try:
+            props = subprocess.check_output(
+                ["xprop", "-id", wid, "_NET_WM_PID", "WM_CLASS"],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode("utf-8", "replace")
+            for line in props.splitlines():
+                if line.startswith("_NET_WM_PID") and "=" in line:
+                    try:
+                        pid = int(line.split("=", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif line.startswith("WM_CLASS") and "=" in line:
+                    wm_class = line.split("=", 1)[1].strip()
+        except (OSError, subprocess.SubprocessError):
+            return
+
+        is_wine = _is_x11_wine_window(pid, wm_class)
+        if wid != self._last_wid or (is_wine and self._active_prefix is None):
+            log.info(
+                "WineBridge: X11 active window changed wid=%s->%s pid=%s cls=%r is_wine=%s",
+                self._last_wid,
+                wid,
+                pid,
+                wm_class,
+                is_wine,
+            )
+            self._last_wid = wid
+            if is_wine:
+                if pid > 0:
+                    info = inspect_wine_process(pid)
+                else:
+                    prefix = os.environ.get("WINEPREFIX") or os.path.expanduser(
+                        str(self.settings.get("default-wine-prefix", default="~/.wine"))
+                    )
+                    info = WineProcessInfo(
+                        pid=0,
+                        wine_prefix=prefix,
+                        display=os.environ.get("DISPLAY"),
+                        wayland_display=os.environ.get("WAYLAND_DISPLAY"),
+                        wine_bin=shutil.which("wine") or "/usr/bin/wine",
+                        sock_path=sock_for_prefix(prefix),
+                    )
+                if info is not None:
+                    self._activate_wine_prefix(info)
+            elif pid > 0 or wm_class:
+                self._active_prefix = None
+                self._last_focus_node = None
+
+    def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
+        self._active_prefix = info.wine_prefix
+        self._active_linux_pid = info.pid
+        client = self._ensure_client(info)
+        if client is None:
+            return
+        focus_node = client.get_focus()
+        if focus_node:
+            log.info(
+                "WineBridge: focus hwnd=%s cls=%r role=%s name=%r",
+                focus_node.get("hwnd"),
+                focus_node.get("className"),
+                focus_node.get("role"),
+                focus_node.get("name"),
+            )
+            self._present_node("focus", focus_node)
+
+    # ------------------------------------------------------------------
+    # Agent management (ported from the NVDA global plugin)
+    # ------------------------------------------------------------------
+
+    def _kill_outdated_bridge(
+        self,
+        sock_path: str,
+        client: WineBridgeClient | None,
+        peer_pid: int | None,
+    ) -> None:
+        if client is not None:
+            try:
+                client.quit(timeout=0.3)
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+            client.close()
+        if peer_pid and peer_pid > 0:
+            try:
+                os.kill(peer_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(peer_pid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    break
+            else:
+                try:
+                    os.kill(peer_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        for path in (sock_path, f"{sock_path}.lock"):
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+
+    def _ensure_client(self, info: WineProcessInfo, launch: bool = True) -> WineBridgeClient | None:
+        """Return a connected client for this prefix, launching the agent when allowed."""
+        if launch:
+            _deploy_controller_dlls(info.wine_prefix, info.wine_bin)
+            _deploy_uia_proxy_dlls(info.wine_prefix, info.wine_bin)
+        existing = self._clients.get(info.wine_prefix)
+        if existing is not None and existing.connected:
+            resp = existing.ping_info()
+            if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+                return existing
+            if launch:
+                log.warning(
+                    "WineBridge: cached bridge on %s is outdated or dead (got=%r expected=%s); replacing",
+                    info.sock_path,
+                    resp.get("version") if resp else None,
+                    BRIDGE_VERSION,
+                )
+                self._clients.pop(info.wine_prefix, None)
+                self._kill_outdated_bridge(info.sock_path, existing, existing.peer_pid())
+            else:
+                self._clients.pop(info.wine_prefix, None)
+                existing.close()
+                return None
+
+        if launch and (not os.path.isfile(_AGENT_EXE) or not os.path.isfile(_SOCK_BIN)):
+            log.warning("WineBridge: agent binaries missing (%s, %s)", _AGENT_EXE, _SOCK_BIN)
+            return None
+        if not launch and not self.settings.get("launch-agents", default=True) and not os.path.exists(info.sock_path):
+            return None
+
+        # Probe an already-running single-instance bridge on this prefix's .sock file.
+        if os.path.exists(info.sock_path):
+            probe_client = WineBridgeClient(
+                sock_path=info.sock_path,
+                on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
+            )
+            try:
+                probe_client.connect(timeout=0.3)
+                peer_pid = probe_client.peer_pid()
+                resp = probe_client.ping_info(timeout=0.8)
+                if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+                    self._clients[info.wine_prefix] = probe_client
+                    log.info(
+                        "WineBridge: connected to existing agent on %s (version=%s pid=%s)",
+                        info.sock_path,
+                        BRIDGE_VERSION,
+                        peer_pid,
+                    )
+                    return probe_client
+                if launch:
+                    log.warning(
+                        "WineBridge: running agent on %s is outdated (got=%r expected=%s pid=%s); killing",
+                        info.sock_path,
+                        resp.get("version") if resp else None,
+                        BRIDGE_VERSION,
+                        peer_pid,
+                    )
+                    self._kill_outdated_bridge(info.sock_path, probe_client, peer_pid)
+                else:
+                    probe_client.close()
+            except OSError:
+                if launch:
+                    self._kill_outdated_bridge(info.sock_path, None, None)
+
+        if not launch or not self.settings.get("launch-agents", default=True):
+            return None
+
+        proc = self._procs.get(info.wine_prefix)
+        if proc is None or proc.poll() is not None:
+            env = os.environ.copy()
+            env["WINEPREFIX"] = info.wine_prefix
+            if info.display:
+                env["DISPLAY"] = info.display
+            if info.wayland_display:
+                env["WAYLAND_DISPLAY"] = info.wayland_display
+            try:
+                proc = subprocess.Popen(
+                    [
+                        _SOCK_BIN,
+                        "--sock",
+                        info.sock_path,
+                        "--wine",
+                        info.wine_bin,
+                        "--agent",
+                        _AGENT_EXE,
+                    ],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._procs[info.wine_prefix] = proc
+                log.info("WineBridge: launched sock supervisor pid=%s on %s", proc.pid, info.sock_path)
+            except OSError as error:
+                log.warning("WineBridge: failed to launch sock supervisor: %s", error)
+                return None
+
+        client = WineBridgeClient(
+            sock_path=info.sock_path,
+            on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
+        )
+        for _ in range(40):
+            if self._stop_event.is_set():
+                return None
+            if os.path.exists(info.sock_path):
+                try:
+                    client.connect(timeout=0.5)
+                    resp = client.ping_info(timeout=1.0)
+                    if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+                        self._clients[info.wine_prefix] = client
+                        log.info("WineBridge: connected to agent on %s (version=%s)", info.sock_path, BRIDGE_VERSION)
+                        return client
+                    client.close()
+                except OSError:
+                    pass
+            time.sleep(0.15)
+        log.warning("WineBridge: timed out waiting for agent on %s", info.sock_path)
+        return None
+
+    # ------------------------------------------------------------------
+    # Event handling and presentation
+    # ------------------------------------------------------------------
+
+    def _on_wine_event(self, prefix: str, msg: dict[str, Any]) -> None:
+        event = msg.get("event")
+        if prefix != self._active_prefix:
+            if event in ("focus", "foreground"):
+                _, x_pid, x_cls = _get_x11_active_window_info()
+                if _is_x11_wine_window(x_pid, x_cls):
+                    self._active_prefix = prefix
+                else:
+                    return
+            else:
+                return
+
+        if event == "controllerSpeak":
+            text = msg.get("text")
+            if isinstance(text, str) and text:
+                GLib.idle_add(self._controller_speak, text)
+            return
+        if event == "controllerCancel":
+            GLib.idle_add(self._controller_cancel)
+            return
+        if event == "controllerBraille":
+            text = msg.get("text")
+            if isinstance(text, str) and text:
+                GLib.idle_add(self._controller_braille, text)
+            return
+        if event == "typedCharacter":
+            ch = msg.get("ch")
+            if isinstance(ch, str) and ch and self.settings.get("announce-typed-characters", default=True):
+                GLib.idle_add(self._speak_typed_character, ch)
+            return
+
+        node = msg.get("node")
+        if isinstance(node, dict):
+            GLib.idle_add(self._present_event_text, str(event), dict(node))
+
+    def _present_node(self, event: str, node: dict[str, Any], force: bool = False) -> None:
+        """Present a node; safe to call from any thread."""
+        if isinstance(node, dict):
+            GLib.idle_add(self._present_event_text, str(event), dict(node), force)
+
+    @staticmethod
+    def _node_caret_key(node: dict[str, Any]) -> str:
+        return "{}:{}:{}".format(
+            node.get("hwnd"), node.get("idChild") or 0, str(node.get("itemHandle") or "0x0")
+        )
+
+    def _present_event_text(self, event: str, node: dict[str, Any], force: bool = False) -> bool:
+        try:
+            if event in ("valueChange", "stateChange", "nameChange", "caret") and self._last_focus_node:
+                same = (
+                    node.get("hwnd") == self._last_focus_node.get("hwnd")
+                    and int(node.get("idChild") or 0) == int(self._last_focus_node.get("idChild") or 0)
+                    and str(node.get("itemHandle") or "0x0") == str(self._last_focus_node.get("itemHandle") or "0x0")
+                )
+                if same:
+                    self._last_focus_node = node
+            if event == "focus":
+                self._last_focus_node = node
+
+            # Seed the caret tracker from every event that reports a stable
+            # (unselected) caret — focus and the value/state updates that
+            # follow typing. The very first arrow press after focus must
+            # already read the crossed character, not fall back to a line.
+            if event in ("focus", "valueChange", "stateChange"):
+                caret = node.get("caret")
+                if isinstance(caret, list) and len(caret) > 1 and caret[0] == caret[1]:
+                    try:
+                        if len(self._last_caret) > 64:
+                            self._last_caret.clear()
+                        self._last_caret[self._node_caret_key(node)] = int(caret[0])
+                    except (TypeError, ValueError):
+                        pass
+
+            prev_caret = None
+            if event == "caret":
+                # Track the caret offset per control so a one-position move
+                # (Left/Right) can read the single crossed character; anything
+                # else falls back to line reading inside presentation.py.
+                key = self._node_caret_key(node)
+                prev_caret = self._last_caret.get(key)
+                caret = node.get("caret")
+                if isinstance(caret, list) and caret:
+                    try:
+                        if len(self._last_caret) > 64:
+                            self._last_caret.clear()
+                        self._last_caret[key] = int(caret[0])
+                    except (TypeError, ValueError):
+                        self._last_caret.pop(key, None)
+                else:
+                    self._last_caret.pop(key, None)
+
+            text = format_node(node, event=event, verbosity=self._verbosity(), prev_caret=prev_caret)
+            if not text:
+                return False
+            # A focused control tends to arrive twice (focus event, then the
+            # state change the focus bit itself raises): identical text within
+            # a breath is the same announcement coming back, and Orca reads
+            # the control once. The refresh command passes force=True. Caret
+            # events are exempt: each move is a deliberate user action, and
+            # arrowing over "ll" in "hello" must say "l" twice.
+            now = time.monotonic()
+            if (not force and event != "caret"
+                    and text == self._last_spoken_text and (now - self._last_spoken_at) < 0.8):
+                return False
+            self._last_spoken_text = text
+            self._last_spoken_at = now
+            if self.settings.get("speech-events", default=True):
+                self.controller.speak_message_internal(text)
+            if self.settings.get("braille-events", default=True):
+                self.controller.display_message_internal(text)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("WineBridge: failed to present event %s", event)
+        return False  # remove the GLib idle source
+
+    def _speak_typed_character(self, ch: str) -> bool:
+        try:
+            if self._last_focus_node is None:
+                return False
+            # Enter (and its cousins "\r"/"\n") stays silent: echoing it only
+            # makes Orca say "carriage return"/"line feed", while the caret
+            # event already reads the new line. Non-printable characters in
+            # general have no spoken form worth echoing here.
+            if not ch.isprintable():
+                return False
+            if self.settings.get("speech-events", default=True):
+                self.controller.speak_message_internal(ch)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("WineBridge: failed to echo typed character")
+        return False
+
+    def _controller_speak(self, text: str) -> bool:
+        try:
+            # Prism and the other controller clients compose their own strings;
+            # they are passed through untouched.
+            self.controller.speak_message_internal(text)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("WineBridge: controllerSpeak failed")
+        return False
+
+    def _controller_cancel(self) -> bool:
+        try:
+            self.controller.execute_command_internal("SpeechManager", "InterruptSpeech")
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("WineBridge: controllerCancel failed")
+        return False
+
+    def _controller_braille(self, text: str) -> bool:
+        try:
+            self.controller.display_message_internal(text)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("WineBridge: controllerBraille failed")
+        return False

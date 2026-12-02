@@ -1,0 +1,93 @@
+name: Build and Release Orca Extension
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build 32/64-bit Wine binaries & Orca extension
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            gcc-mingw-w64-x86-64 \
+            gcc-mingw-w64-i686 \
+            zip \
+            unzip \
+            file
+
+      - name: Build extension from scratch
+        run: |
+          chmod +x build.sh
+          ./build.sh clean
+          ./build.sh package
+
+      - name: Verify 32-bit, 64-bit, and Linux binaries
+        run: |
+          set -euo pipefail
+          EXT_DIR="extension/wine_bridge"
+
+          for bin in \
+            "$EXT_DIR/wine-a11y-bridge.exe" \
+            "$EXT_DIR/wine-a11y-hook.dll" \
+            "$EXT_DIR/nvdaControllerClient64.dll" \
+            "$EXT_DIR/nvdaControllerClient32.dll" \
+            "$EXT_DIR/wine-sapi-tts64.dll" \
+            "$EXT_DIR/wine-sapi-tts32.dll" \
+            "$EXT_DIR/wine-a11y-sock" \
+            "$EXT_DIR/bridge_version.py"
+          do
+            test -s "$bin" || { echo "Missing binary: $bin"; exit 1; }
+          done
+
+          file "$EXT_DIR"/nvdaControllerClient32.dll | grep -q "PE32 executable"
+          file "$EXT_DIR"/wine-sapi-tts32.dll | grep -q "PE32 executable"
+          file "$EXT_DIR"/nvdaControllerClient64.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-sapi-tts64.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-a11y-bridge.exe | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-a11y-hook.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-a11y-sock | grep -q "ELF 64-bit"
+
+          unzip -l orca-wine-bridge.zip
+          unzip -l orca-wine-bridge.zip | grep -q "nvdaControllerClient32.dll"
+          unzip -l orca-wine-bridge.zip | grep -q "nvdaControllerClient64.dll"
+          unzip -l orca-wine-bridge.zip | grep -q "wine-sapi-tts32.dll"
+          unzip -l orca-wine-bridge.zip | grep -q "wine-sapi-tts64.dll"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orca-wine-bridge.zip
+          path: orca-wine-bridge.zip
+
+      - name: Publish rolling GitHub Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Latest Build (${{ github.sha }})"
+          body: |
+            Automated build from commit `${{ github.sha }}`.
+
+            **Linux-only Orca 51+ user extension.** Do **not** install this on Windows.
+
+            Install: unzip `orca-wine-bridge.zip` into `~/.local/share/orca/extensions/`,
+            then run `orca --approve-extension wine_bridge` and restart Orca.
+
+            Includes:
+            - 64-bit (`x86_64`) & 32-bit (`i686` / WoW64) Windows binaries (`nvdaControllerClient64/32.dll`, `wine-sapi-tts64/32.dll`, `wine-a11y-bridge.exe`, `wine-a11y-hook.dll`)
+            - Linux `AF_UNIX` socket supervisor (`wine-a11y-sock`)
+          files: orca-wine-bridge.zip
+          prerelease: false
+          make_latest: true
