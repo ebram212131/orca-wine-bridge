@@ -42,6 +42,14 @@ log = logging.getLogger(__name__)
 
 _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
 _AGENT32_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge32.exe")
+# The same agent binaries under the process names real NVDA runs: nvda.exe
+# (64-bit) and nvda_slave.exe (the 32-bit one). Games that detect screen
+# readers by scanning the process list — WMI Win32_Process, Toolhelp32
+# snapshots, "is there an nvda.exe" checks — find these the same way they
+# find the BlindGameTalk reference stand-in. The agents are LAUNCHED under
+# these names; wine-a11y-bridge.exe stays as an alias for older setups.
+_NVDA_EXE = os.path.join(os.path.dirname(__file__), "nvda.exe")
+_NVDA_SLAVE_EXE = os.path.join(os.path.dirname(__file__), "nvda_slave.exe")
 _SOCK_BIN = os.path.join(os.path.dirname(__file__), "wine-a11y-sock")
 _CTRL64_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient64.dll")
 _CTRL32_DLL = os.path.join(os.path.dirname(__file__), "nvdaControllerClient32.dll")
@@ -68,10 +76,11 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
     flip Wine's whole 32-bit view of HKLM\\Software and must be avoided.
 
     Both agents are also mirrored into the prefix (system32 for the 64-bit
-    agent, syswow64 for the 32-bit one). They are normally launched straight
-    from the extension directory through Wine's Z: drive, but prefix-local
-    copies keep the layout identical to the BlindGameTalk reference, where
-    every piece of the stand-in lives in the Windows system directories.
+    agent, syswow64 for the 32-bit one), additionally under the process
+    names real NVDA runs — nvda.exe in system32, nvda_slave.exe in
+    syswow64 — so process-list scans see what they see with the
+    BlindGameTalk reference, where the stand-in lives in the Windows system
+    directories under exactly those names.
     """
     targets = [
         (_CTRL64_DLL, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvdaControllerClient64.dll")),
@@ -82,6 +91,8 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
         (_HOOK32_DLL, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-hook32.dll")),
         (_AGENT_EXE, os.path.join(wine_prefix, "drive_c", "windows", "system32", "wine-a11y-bridge.exe")),
         (_AGENT32_EXE, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "wine-a11y-bridge32.exe")),
+        (_NVDA_EXE, os.path.join(wine_prefix, "drive_c", "windows", "system32", "nvda.exe")),
+        (_NVDA_SLAVE_EXE, os.path.join(wine_prefix, "drive_c", "windows", "syswow64", "nvda_slave.exe")),
     ]
     sapi_updated = False
     for src, dst in targets:
@@ -805,11 +816,18 @@ class WineBridge(Extension):
                 # Both bitnesses run side by side: a 64-bit agent cannot read
                 # a 32-bit program's controls (and vice versa), so the 32-bit
                 # (WoW64) agent is launched beside the 64-bit one whenever its
-                # binary ships.
-                if os.path.isfile(_AGENT32_EXE):
-                    sock_cmd += ["--agent", _AGENT_EXE, "--agent32", _AGENT32_EXE]
+                # binary ships. Each is launched under the process name real
+                # NVDA uses (nvda.exe / nvda_slave.exe) when those copies
+                # exist, so process-list scans detect the stand-in too.
+                if os.path.isfile(_NVDA_EXE):
+                    agent64 = _NVDA_EXE
                 else:
-                    sock_cmd += ["--agent", _AGENT_EXE]
+                    agent64 = _AGENT_EXE
+                if os.path.isfile(_NVDA_SLAVE_EXE) or os.path.isfile(_AGENT32_EXE):
+                    agent32 = _NVDA_SLAVE_EXE if os.path.isfile(_NVDA_SLAVE_EXE) else _AGENT32_EXE
+                    sock_cmd += ["--agent", agent64, "--agent32", agent32]
+                else:
+                    sock_cmd += ["--agent", agent64]
                 proc = subprocess.Popen(
                     sock_cmd,
                     env=env,

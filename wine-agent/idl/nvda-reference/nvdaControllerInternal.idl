@@ -1,0 +1,104 @@
+/*
+A part of NonVisual Desktop Access (NVDA)
+Copyright (C) 2006-2026 NV Access Limited, rui Batista, Google LLC, Christopher Toth, Leonard de Ruijter
+This file may be used under the terms of the GNU General Public License, version 2 or later, as modified by the NVDA license.
+For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
+*/
+
+cpp_quote("/*")
+cpp_quote("A part of NonVisual Desktop Access (NVDA)")
+cpp_quote("Copyright (C) 2006-2026 NV Access Limited, rui Batista, Google LLC, Christopher Toth, Leonard de Ruijter")
+cpp_quote("This file may be used under the terms of the GNU General Public License, version 2 or later, as modified by the NVDA license.")
+cpp_quote("For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt")
+cpp_quote("*/")
+
+/**
+ * Methods  to control NVDA via NVDA in-process code.
+ */
+[
+	uuid(B8934CDF-D229-40f0-A082-0F60D39F44D7),
+	version(1.0),
+]
+interface NvdaControllerInternal {
+
+	error_status_t __stdcall requestRegistration([in,string] const wchar_t* uuidString);
+
+/**
+ * Notifies NVDA that the keyboard layout has changed for this thread. 
+ * @param threadID the thread the layout change occured in
+ * @param hkl the current layout retreaved either by GetKeyboardLayout or the lParam of wm_inputLangChange.
+ * @param layoutString the current identifier string returned from GetKeyboardLayoutName.
+ */
+	error_status_t __stdcall inputLangChangeNotify([in] const long threadID, [in] const unsigned long hkl, [in,string] const wchar_t* layoutString);
+
+/**
+ * Notifies NVDA that a character has been typed in this thread.
+ * @param ch the character typed.
+ */
+	error_status_t __stdcall typedCharacterNotify([in] const wchar_t ch);
+
+/**
+ * Notifies NVDA that text in the given rectangle (in screen coordinates), in the given window, has changed.
+ */
+	error_status_t __stdcall displayModelTextChangeNotify([in] const long hwnd, [in] const long left, [in] const long top, [in] const long right, [in] const long bottom); 
+
+/**
+ * Logs a message at the given level to NVDA
+ * @param level the level of the message
+ * @param process Id of the process where the message is sent from
+ * @param message the log message
+ */
+	error_status_t __stdcall logMessage([in] const long level, [in] const long processID, [in,string] const wchar_t* message);
+
+/**
+ * Notifies NVDA of updates to the current input composition (including the full content, the selection offsets and the newly added text if any).
+ */
+	error_status_t __stdcall inputCompositionUpdate([in,string] const wchar_t* compositionString, [in] const int selectionStart, [in] const int selectionEnd, [in] const int isReading);
+
+	error_status_t __stdcall inputCandidateListUpdate([in,string] const wchar_t* candidates, [in] const long selectionIndex, [in,string] const wchar_t* inputMethod);
+
+	error_status_t __stdcall IMEOpenStatusUpdate([in] const long open);
+
+	error_status_t __stdcall inputConversionModeUpdate([in] const long oldFlags, [in] const long newFlags,[in] const unsigned long lcid);
+
+/**
+ * Notifies NVDA that a virtual buffer has changed.
+ */
+	error_status_t __stdcall vbufChangeNotify([in] const int rootDocHandle, [in] const int rootID);
+
+/**
+* Requests for installation of the add-on package from specified path.
+* @param addonPath path to the add-on package file.
+*/
+	error_status_t __stdcall installAddonPackageFromPath([in, string] const wchar_t* addonPath);
+
+/**
+ * Notifies NVDA that a focus rect has been drawn in the given window.
+ */
+	error_status_t __stdcall drawFocusRectNotify([in] const long hwnd, [in] const long left, [in] const long top, [in] const long right, [in] const long bottom);   
+
+/**
+ * Notifies NVDA that a live region was updated.
+ * @param text the text to report for the live region.
+ * @param level The level of live region, I.E. "polite"
+ */
+	error_status_t __stdcall reportLiveRegion([in,string] const wchar_t* text, [in,string] const wchar_t* level);
+
+/**
+ * Asks NVDA to open currently used configuration directory.
+ */
+	error_status_t __stdcall openConfigDirectory();
+
+/**
+ * Handles a remote URL request from the slave process.
+ * @param url The nvdaremote:// URL to process.
+ */
+	error_status_t __stdcall handleRemoteURL([in,string] const wchar_t* url);
+
+/**
+ * Notifies NVDA of the progress of an operation that NVDA started in another process, such as the elevated installer.
+ * @param step The step the operation is in. Its meaning depends on the operation.
+ * @param percentage The overall progress of the operation, from 0 to 100.
+ */
+	error_status_t __stdcall progressNotify([in] const long step, [in] const long percentage);
+};

@@ -1,8 +1,42 @@
 /*
  * bridge_nvda_rpc.c — Official NVDA Controller ncalrpc RPC server.
+ *
+ * The interface definitions served here are NVDA's own, compiled with widl:
+ * idl/nvdaController.idl is a copy of NVDA's
+ * nvdaHelper/interfaces/nvdaController/nvdaController.idl (NvdaController,
+ * NvdaController2, NvdaController3 — every interface every
+ * nvdaControllerClient.dll from 2012 on was built from) with only the two
+ * widl-incompatible NvdaController2 procedures removed ([callback]
+ * onSsmlMarkReached and setOnSsmlMarkReachedCallback; both come after
+ * getProcessId and speakSsml, so every procedure number a client sends is
+ * unchanged), and nvdaController.h + nvdaController_s.c (64-bit) /
+ * nvdaController_s_x86.c (32-bit) are widl's generated server stubs. The
+ * generated stubs carry the real MIDL_SERVER_INFO / proc format strings, so
+ * Wine's rpcrt4 dispatches calls the same way it does for real NVDA — the
+ * hand-built RPC_SERVER_INTERFACE this file once served made Wine's rpcrt4
+ * reject or mis-dispatch the very calls nvdaControllerClient uses to test
+ * for NVDA (testIfRunning), which is what made programs fall back to SAPI.
+ *
+ * Registration mirrors the BlindGameTalk stand-in (the proven reference):
+ * RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH, since controller clients set no
+ * authentication, plus RpcServerListen(..., TRUE) so the agent's message
+ * loop stays in charge.
  */
 
 #include "bridge.h"
+#include "nvdaController.h"
+
+/* mingw-w64 14 rpcndr.h #defines midl_user_allocate to MIDL_user_allocate
+ * and declares it taking size_t; older mingw leaves the lowercase name for
+ * the stubs to link against. `size_t` (not SIZE_T) matches the declaration
+ * in both cases on both bitnesses. */
+void *__RPC_USER midl_user_allocate(size_t size) {
+    return malloc(size);
+}
+
+void __RPC_USER midl_user_free(void *p) {
+    free(p);
+}
 
 static void push_ctrl_from_rpc(DWORD kind, const wchar_t *text) {
     if (!g_ctrl_ring || !g_msg_wnd) return;
@@ -19,142 +53,144 @@ static void push_ctrl_from_rpc(DWORD kind, const wchar_t *text) {
     PostMessageW(g_msg_wnd, WM_CTRL_EVENT, (WPARAM)idx, 0);
 }
 
-static BOOL read_ndr_wstr(PRPC_MESSAGE msg, wchar_t *out, size_t outChars) {
-    out[0] = L'\0';
-    if (!msg->Buffer || msg->BufferLength < 12) return FALSE;
-    const unsigned char *p = (const unsigned char *)msg->Buffer;
-    DWORD actualCount = *(const DWORD *)(p + 8);
-    if (actualCount == 0 || (size_t)msg->BufferLength < 12 + (size_t)actualCount * 2) return FALSE;
-    const wchar_t *src = (const wchar_t *)(p + 12);
-    size_t maxScan = (actualCount < outChars - 1) ? actualCount : (outChars - 1);
-    size_t copyChars = 0;
-    while (copyChars < maxScan && src[copyChars] != L'\0') {
-        copyChars++;
-    }
-    wmemcpy(out, src, copyChars);
-    out[copyChars] = L'\0';
-    return TRUE;
-}
-
-static void reply_rpc_u32(PRPC_MESSAGE msg, DWORD val) {
-    msg->BufferLength = sizeof(DWORD);
-    if (I_RpcGetBuffer(msg) == RPC_S_OK && msg->Buffer) {
-        *(DWORD *)msg->Buffer = val;
-    }
-}
-
-static void __RPC_API nvda_ctrl1_dispatch(PRPC_MESSAGE msg) {
-    wchar_t buf[CTRL_TEXT_CHARS];
-    switch (msg->ProcNum) {
-        case 0: /* testIfRunning */
-            reply_rpc_u32(msg, 0);
-            break;
-        case 1: /* speakText */
-            if (read_ndr_wstr(msg, buf, CTRL_TEXT_CHARS) && buf[0]) {
-                push_ctrl_from_rpc(CTRL_SPEAK_TEXT, buf);
+/* Appends the entity named at p (just past '&') to out; returns chars consumed. */
+static size_t decode_entity(const wchar_t *p, wchar_t *out, size_t *o) {
+    static const struct { const wchar_t *name; wchar_t ch; } known[] = {
+        {L"amp;", L'&'}, {L"lt;", L'<'}, {L"gt;", L'>'}, {L"quot;", L'"'}, {L"apos;", L'\''},
+    };
+    size_t i;
+    if (p[0] == L'#') {
+        wchar_t *end;
+        unsigned long cp = p[1] == L'x' || p[1] == L'X' ? wcstoul(p + 2, &end, 16) : wcstoul(p + 1, &end, 10);
+        if (*end == L';' && cp > 0 && cp < 0x110000) {
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                out[(*o)++] = (wchar_t)(0xD800 + (cp >> 10));
+                out[(*o)++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+            } else {
+                out[(*o)++] = (wchar_t)cp;
             }
-            reply_rpc_u32(msg, 0);
-            break;
-        case 2: /* cancelSpeech */
-            push_ctrl_from_rpc(CTRL_CANCEL_SPEECH, NULL);
-            reply_rpc_u32(msg, 0);
-            break;
-        case 3: /* brailleMessage */
-            if (read_ndr_wstr(msg, buf, CTRL_TEXT_CHARS) && buf[0]) {
-                push_ctrl_from_rpc(CTRL_BRAILLE_MSG, buf);
-            }
-            reply_rpc_u32(msg, 0);
-            break;
-        default:
-            reply_rpc_u32(msg, 0);
-            break;
-    }
-}
-
-static void __RPC_API nvda_ctrl2_dispatch(PRPC_MESSAGE msg) {
-    wchar_t buf[CTRL_TEXT_CHARS];
-    if (msg->ProcNum == 0) { /* getProcessId([out] ulong *pid) */
-        msg->BufferLength = 8;
-        if (I_RpcGetBuffer(msg) == RPC_S_OK && msg->Buffer) {
-            DWORD *out = (DWORD *)msg->Buffer;
-            out[0] = GetCurrentProcessId();
-            out[1] = 0;
+            return (size_t)(end - p) + 1;
         }
-        return;
     }
-    if (msg->ProcNum == 1) { /* speakSsml */
-        if (read_ndr_wstr(msg, buf, CTRL_TEXT_CHARS) && buf[0]) {
-            wchar_t plain[CTRL_TEXT_CHARS];
-            size_t j = 0;
-            int in_tag = 0;
-            for (size_t i = 0; buf[i] && j + 1 < CTRL_TEXT_CHARS; i++) {
-                if (buf[i] == L'<') { in_tag = 1; continue; }
-                if (buf[i] == L'>') {
-                    in_tag = 0;
-                    if (j > 0 && plain[j - 1] != L' ') plain[j++] = L' ';
-                    continue;
+    for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        size_t n = wcslen(known[i].name);
+        if (wcsncmp(p, known[i].name, n) == 0) {
+            out[(*o)++] = known[i].ch;
+            return n;
+        }
+    }
+    out[(*o)++] = L'&';
+    return 0;
+}
+
+/* Reduces SSML to its spoken text: tags dropped, entities decoded. */
+static wchar_t *ssml_to_text(const wchar_t *ssml) {
+    size_t n = wcslen(ssml), o = 0;
+    wchar_t *out = (wchar_t *)malloc((n + 1) * sizeof *out);
+    const wchar_t *p = ssml;
+    if (!out) return NULL;
+    while (*p) {
+        if (*p == L'<') {
+            const wchar_t *end = wcschr(p, L'>');
+            if (!end) break;
+            /* A break or paragraph boundary should not glue words together. */
+            if (o > 0 && out[o - 1] != L' ') out[o++] = L' ';
+            p = end + 1;
+        } else if (*p == L'&') {
+            p += 1 + decode_entity(p + 1, out, &o);
+        } else {
+            out[o++] = *p++;
+        }
+    }
+    out[o] = L'\0';
+    return out;
+}
+
+/* ---- NVDA Controller RPC entry points (widl-generated server prototypes) --
+ *
+ * NVDA queues controller text behind whatever it is already saying; callers
+ * wanting an interrupt call cancelSpeech first, as Tolk and Prism both do.
+ * speakSsml with SPEECH_PRIORITY_NOW is the one caller-side interrupt, so it
+ * cancels before speaking, exactly the way real NVDA treats that priority. */
+
+error_status_t __stdcall nvdaController_testIfRunning(void) {
+    return ERROR_SUCCESS;
+}
+
+error_status_t __stdcall nvdaController_speakText(const wchar_t *text) {
+    if (text && text[0]) {
+        push_ctrl_from_rpc(CTRL_SPEAK_TEXT, text);
+    }
+    return ERROR_SUCCESS;
+}
+
+error_status_t __stdcall nvdaController_cancelSpeech(void) {
+    push_ctrl_from_rpc(CTRL_CANCEL_SPEECH, NULL);
+    return ERROR_SUCCESS;
+}
+
+/* There is no braille display to show it on; succeed like NVDA with braille off. */
+error_status_t __stdcall nvdaController_brailleMessage(const wchar_t *message) {
+    if (message && message[0]) {
+        push_ctrl_from_rpc(CTRL_BRAILLE_MSG, message);
+    }
+    return ERROR_SUCCESS;
+}
+
+error_status_t __stdcall nvdaController_getProcessId(ULONG *pid) {
+    *pid = GetCurrentProcessId();
+    return ERROR_SUCCESS;
+}
+
+error_status_t __stdcall nvdaController_speakSsml(
+        const wchar_t *ssml,
+        const SYMBOL_LEVEL symbolLevel,
+        const SPEECH_PRIORITY priority,
+        const boolean asynchronous) {
+    (void)symbolLevel;
+    (void)asynchronous;
+    if (ssml && ssml[0]) {
+        wchar_t *plain = ssml_to_text(ssml);
+        if (plain) {
+            if (plain[0]) {
+                /* "Right now" priority interrupts, the way NVDA does it;
+                 * every other priority queues behind current speech. */
+                if (priority == SPEECH_PRIORITY_NOW) {
+                    push_ctrl_from_rpc(CTRL_CANCEL_SPEECH, NULL);
                 }
-                if (!in_tag) plain[j++] = buf[i];
+                push_ctrl_from_rpc(CTRL_SPEAK_TEXT, plain);
             }
-            plain[j] = L'\0';
-            if (plain[0]) push_ctrl_from_rpc(CTRL_SPEAK_TEXT, plain);
+            free(plain);
         }
     }
-    reply_rpc_u32(msg, 0);
+    return ERROR_SUCCESS;
 }
 
-static void __RPC_API nvda_ctrl3_dispatch(PRPC_MESSAGE msg) {
-    if (msg->ProcNum == 0) { /* isSpeaking([out] boolean *speaking) */
-        msg->BufferLength = 8;
-        if (I_RpcGetBuffer(msg) == RPC_S_OK && msg->Buffer) {
-            DWORD *out = (DWORD *)msg->Buffer;
-            out[0] = 0;
-            out[1] = 0;
-        }
-        return;
-    }
-    reply_rpc_u32(msg, 0);
+/* Crosstalk semantics (shared with the reference stand-in): there are no
+ * per-utterance ids to track, so callers that wait for speech end must not
+ * be held hostage — report silent while connected. */
+error_status_t __stdcall nvdaController_isSpeaking(boolean *speaking) {
+    *speaking = FALSE;
+    return ERROR_SUCCESS;
 }
-
-static RPC_DISPATCH_FUNCTION g_ctrl1_procs[] = {
-    nvda_ctrl1_dispatch, nvda_ctrl1_dispatch, nvda_ctrl1_dispatch, nvda_ctrl1_dispatch
-};
-static RPC_DISPATCH_TABLE g_ctrl1_table = { 4, g_ctrl1_procs, 0 };
-
-static RPC_DISPATCH_FUNCTION g_ctrl2_procs[] = {
-    nvda_ctrl2_dispatch, nvda_ctrl2_dispatch
-};
-static RPC_DISPATCH_TABLE g_ctrl2_table = { 2, g_ctrl2_procs, 0 };
-
-static RPC_DISPATCH_FUNCTION g_ctrl3_procs[] = {
-    nvda_ctrl3_dispatch
-};
-static RPC_DISPATCH_TABLE g_ctrl3_table = { 1, g_ctrl3_procs, 0 };
-
-static RPC_SERVER_INTERFACE g_ctrl1_iface = {
-    sizeof(RPC_SERVER_INTERFACE),
-    { { 0xDFF50B99, 0xF7FD, 0x4CA7, { 0xA8, 0x2C, 0xDA, 0xEB, 0x3E, 0x02, 0x52, 0x95 } }, { 1, 0 } },
-    { { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 } },
-    &g_ctrl1_table, 0, NULL, NULL, NULL, 0
-};
-
-static RPC_SERVER_INTERFACE g_ctrl2_iface = {
-    sizeof(RPC_SERVER_INTERFACE),
-    { { 0x3D168D45, 0xCB58, 0x4270, { 0x82, 0x57, 0x4E, 0x0B, 0xE5, 0x15, 0xD5, 0x57 } }, { 1, 0 } },
-    { { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 } },
-    &g_ctrl2_table, 0, NULL, NULL, NULL, 0
-};
-
-static RPC_SERVER_INTERFACE g_ctrl3_iface = {
-    sizeof(RPC_SERVER_INTERFACE),
-    { { 0x019E4216, 0xA9A1, 0x7540, { 0xA2, 0x17, 0xE1, 0xA2, 0xD2, 0x79, 0x30, 0x25 } }, { 1, 0 } },
-    { { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 } },
-    &g_ctrl3_table, 0, NULL, NULL, NULL, 0
-};
 
 static BOOL g_rpc_listening = FALSE;
 
+static BOOL listen_on(const wchar_t *endpoint) {
+    RPC_STATUS st = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc",
+                                           RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
+                                           (RPC_WSTR)endpoint, NULL);
+    return st == RPC_S_OK || st == RPC_S_DUPLICATE_ENDPOINT;
+}
+
 void start_nvda_rpc_server(void) {
+    RPC_IF_HANDLE ifs[] = {
+        nvdaController_NvdaController_v1_0_s_ifspec,
+        nvdaController_NvdaController2_v1_0_s_ifspec,
+        nvdaController_NvdaController3_v1_0_s_ifspec,
+    };
+
     /* Clients derive the endpoint from their own session and desktop, the
      * way nvdaControllerClient and NVDA itself do. Listen on the current
      * desktop's name, on "Default" for clients that assume the default
@@ -172,31 +208,34 @@ void start_nvda_rpc_server(void) {
 
     BOOL any = FALSE;
     for (int i = 0; i < 3; i++) {
-        RPC_STATUS st = RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc",
-                                               RPC_C_LISTEN_MAX_CALLS_DEFAULT,
-                                               (RPC_WSTR)eps[i], NULL);
-        if (st == RPC_S_OK || st == RPC_S_DUPLICATE_ENDPOINT) any = TRUE;
+        any |= listen_on(eps[i]);
     }
-    if (any) {
-        RpcServerRegisterIf2(&g_ctrl1_iface, NULL, NULL, RPC_IF_ALLOW_LOCAL_ONLY,
-                             RPC_C_LISTEN_MAX_CALLS_DEFAULT, (unsigned)-1, NULL);
-        RpcServerRegisterIf2(&g_ctrl2_iface, NULL, NULL, RPC_IF_ALLOW_LOCAL_ONLY,
-                             RPC_C_LISTEN_MAX_CALLS_DEFAULT, (unsigned)-1, NULL);
-        RpcServerRegisterIf2(&g_ctrl3_iface, NULL, NULL, RPC_IF_ALLOW_LOCAL_ONLY,
-                             RPC_C_LISTEN_MAX_CALLS_DEFAULT, (unsigned)-1, NULL);
-        RPC_STATUS lst = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
-        if (lst == RPC_S_OK || lst == RPC_S_ALREADY_LISTENING) {
-            g_rpc_listening = TRUE;
+    if (!any) return;
+
+    for (int i = 0; i < 3; i++) {
+        RPC_STATUS st = RpcServerRegisterIf2(ifs[i], NULL, NULL,
+                                             RPC_IF_ALLOW_CALLBACKS_WITH_NO_AUTH,
+                                             RPC_C_LISTEN_MAX_CALLS_DEFAULT,
+                                             (unsigned)-1, NULL);
+        if (st != RPC_S_OK) {
+            fprintf(stderr, "wine-a11y-bridge: RpcServerRegisterIf2 if %d failed %lu\n",
+                    i, (unsigned long)st);
+            fflush(stderr);
+            return;
         }
+    }
+    RPC_STATUS lst = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
+    if (lst == RPC_S_OK || lst == RPC_S_ALREADY_LISTENING) {
+        g_rpc_listening = TRUE;
     }
 }
 
 void stop_nvda_rpc_server(void) {
     if (g_rpc_listening) {
         RpcMgmtStopServerListening(NULL);
-        RpcServerUnregisterIf(&g_ctrl1_iface, NULL, FALSE);
-        RpcServerUnregisterIf(&g_ctrl2_iface, NULL, FALSE);
-        RpcServerUnregisterIf(&g_ctrl3_iface, NULL, FALSE);
+        RpcServerUnregisterIf(nvdaController_NvdaController_v1_0_s_ifspec, NULL, FALSE);
+        RpcServerUnregisterIf(nvdaController_NvdaController2_v1_0_s_ifspec, NULL, FALSE);
+        RpcServerUnregisterIf(nvdaController_NvdaController3_v1_0_s_ifspec, NULL, FALSE);
         g_rpc_listening = FALSE;
     }
 }

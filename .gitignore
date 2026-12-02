@@ -1,6 +1,8 @@
 # Windows binaries built by build.sh
 extension/wine_bridge/wine-a11y-bridge.exe
 extension/wine_bridge/wine-a11y-bridge32.exe
+extension/wine_bridge/nvda.exe
+extension/wine_bridge/nvda_slave.exe
 extension/wine_bridge/wine-a11y-hook.dll
 extension/wine_bridge/wine-a11y-hook32.dll
 extension/wine_bridge/wine-a11y-sock
