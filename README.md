@@ -191,7 +191,7 @@ python3 tests/test_builtin_apps_rig.py    # requires wine + xvfb-run
 
 `tests/stubs/` contains minimal `orca`/`gi` stubs implementing just the documented Orca 51 extension API surface, so the extension logic can be exercised without a desktop session. The remaining rig tests in the upstream repository (`test_notepad_rig.py`, `test_controller_rig.py`, `test_complex_ui_rig.py`, `test_multiapp_rig.py`) launch a full Linda installation and were not ported.
 
-## Universal launcher support (Steam / Epic / Heroic / Lutris / Bottles / CrossOver)
+## Universal launcher support (Steam / Epic / Heroic / Lutris / Bottles / CrossOver / UMU)
 
 Every common Wine fork carries, in the focused window's process environment,
 the variables that make *its* wine binary find its prefix, loader, server,
@@ -200,14 +200,22 @@ install*, not on the system. The bridge captures that Wine-relevant subset
 from `/proc/<pid>/environ` (and, when the focused process stripped it, from
 its parent-process tree) and forwards it to the supervisor and the deploy
 (`regsvr32` / `reg`) commands, so the agent runs inside **exactly the same
-Wine as the game**. One mechanism covers them all:
+Wine as the game**. One mechanism covers them all — and because every
+launcher built on top of Wine/Proton necessarily sets the standard Wine
+variables (`WINEPREFIX` at minimum) for its wine binary to function, **any
+future launcher works without changes**:
 
 - **Steam / Proton** — `WINEPREFIX`, `WINELOADER`, `WINESERVER`,
   `WINEDLLPATH`, `STEAM_COMPAT_*`.
-- **Epic Games** — run through Heroic, Legendary, or a manual Wine prefix;
-  whichever sets the Wine variables is picked up.
+- **Epic Games Launcher** — the official store app is a Windows program run
+  under Wine via Heroic, Lutris, Legendary, or a manual prefix; whichever
+  launcher set the Wine variables is picked up, and `EPIC_*`/`LEGENDARY_*`
+  tunables are forwarded. The status report surfaces "Epic Games" when the
+  launcher's own variables are present.
 - **Heroic Games Launcher** — its Wine/Proton runners set the Wine
-  variables; `HEROIC_*` tunables are forwarded.
+  variables; `HEROIC_*` tunables are forwarded. Heroic now defaults to the
+  UMU runner for Proton titles (see below), and is still reported as
+  "Heroic" (the launcher wins over the runner).
 - **Lutris** — its Wine-GE / lutris-fshack runners set the Wine variables;
   `LUTRIS_*` is forwarded.
 - **Bottles** — bottle dirs are real Wine prefixes; `BOTTLE`/`BOTTLE_*` are
@@ -217,6 +225,10 @@ Wine as the game**. One mechanism covers them all:
   or `<CX_ROOT>/bin/wine`; `CX_BOTTLE`/`CX_ROOT`/`CX_*` are detected, the
   prefix is derived from `CX_BOTTLE` when `WINEPREFIX` is absent, and the
   CrossOver wine binary is found via the well-known locations.
+- **UMU launcher** — the Proton runner Heroic/Lutris now default to for
+  non-Steam titles; it mimics Steam's `STEAM_COMPAT_*` variables, so it is
+  bridged exactly like Proton, and is reported as "Proton (UMU)" (distinct
+  from a real Steam app) when its own `UMU_*` variables are present.
 
 This is what makes foreign prefixes work at all: running the *system* `wine`
 against a Proton / CrossOver / Lutris prefix — or running that launcher's
@@ -228,7 +240,7 @@ The bridge therefore:
   name (instead of falling back to the system `wine`, which silently
   version-mismatches a foreign prefix), and tries the well-known CrossOver
   wine locations when a CrossOver bottle is detected;
-- derives `WINEPREFIX` from `STEAM_COMPAT_DATA_PATH/pfx` (Proton) or
+- derives `WINEPREFIX` from `STEAM_COMPAT_DATA_PATH/pfx` (Proton/UMU) or
   `~/.cxoffice/<CX_BOTTLE>/` (CrossOver) when the launcher leaves it
   implicit;
 - recognises `STEAM_COMPAT_*`, `CX_*`, and `BOTTLE` as Wine-process
@@ -239,8 +251,8 @@ The bridge therefore:
   strip them), recovering the setup from the first ancestor that carries it.
 
 Press **Orca+Shift+B** for a status report: when a foreign prefix is active
-it announces the detected launcher (Proton (Steam), CrossOver, Bottles,
-Heroic, Lutris, Flatpak Wine, or Wine).
+it announces the detected launcher (Proton (Steam), Proton (UMU), CrossOver,
+Bottles, Heroic, Lutris, Epic Games, Flatpak Wine, or Wine).
 
 Nothing is run against the prefix until one of its windows is focused — the
 Linda-style start mechanism is unchanged, so bringing any prefix up is
@@ -272,6 +284,11 @@ always the launcher's doing, never the bridge's.
 - **CrossOver.** Make sure `cxoffice` is installed so `/opt/cxoffice/bin/wine`
   exists (or set `CX_ROOT` for a relocated install). CrossOver bottles are
   detected from `CX_BOTTLE`; no manual prefix configuration is needed.
+- **A launcher nothing here mentions.** If it runs Windows programs through
+  Wine or a Wine fork, it sets `WINEPREFIX` (mandatory for wine to locate
+  the prefix) and almost always `WINELOADER`; the bridge picks those up and
+  forwards every `WINE_*`-prefixed variable, so it works out of the box.
+  The status report will simply say "Wine" for an unknown launcher.
 
 ## Limitations
 

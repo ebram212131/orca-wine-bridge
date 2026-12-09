@@ -59,6 +59,13 @@ from dataclasses import dataclass, field
 _ENV_FORWARD_PREFIXES = (
     "WINE", "STEAM", "PROTON", "DXVK", "VKD3D", "GST", "LC_",
     "CX", "BOTTLE", "FLATPAK", "HEROIC", "LUTRIS",
+    # Epic Games Launcher (the Windows store app run under Wine), the
+    # Legendary CLI that fetches Epic games, and the UMU launcher that
+    # Heroic/Lutris now use to provide a Steam-Runtime Proton for non-Steam
+    # titles. Forwarding their tunables keeps the bridge universal: any
+    # launcher built on top of Wine/Proton is covered as long as it sets the
+    # standard Wine variables, which every one of them does.
+    "EPIC", "LEGENDARY", "UMU", "GAMEMODE", "MANGOHUD", "GAMESCOPE",
 )
 _ENV_FORWARD_EXACT = frozenset({
     # Wine core
@@ -93,6 +100,8 @@ _WINE_ENV_MARKERS = (
     "STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
     "CX_BOTTLE", "CX_ROOT", "CX_OFFICE",
     "BOTTLE",
+    # UMU sets STEAM_COMPAT_* (it mimics Steam's Proton), so it is already
+    # caught above; no separate marker needed.
 )
 
 # Well-known CrossOver wine binary locations, tried when WINELOADER is absent
@@ -170,12 +179,18 @@ def _detect_launcher(proc_env: dict[str, str], wine_bin: str) -> str:
     """Best-effort launcher name for status reporting (Proton/CrossOver/...).
 
     Heuristic only — drives nothing functional, it just makes the bridge
-    status report tell the user which launcher's prefix is active.
+    status report tell the user which launcher's prefix is active. Detection
+    is layered: a launcher like Heroic that runs games through the UMU
+    Proton runner is reported by the *launcher* (Heroic), not the runner,
+    because UMU mimics Steam's STEAM_COMPAT_* variables — so the UMU/runner
+    check must come after the launcher checks but before the generic
+    "Proton (Steam)" fallback, and the Steam check must distinguish a real
+    Steam app id from a UMU-borrowed one.
     """
     loader = (proc_env.get("WINELOADER") or wine_bin or "").lower()
-    if "STEAM_COMPAT_DATA_PATH" in proc_env or "STEAM_COMPAT_APP_ID" in proc_env \
-            or "steamm" in loader or "/proton" in loader or "proton" in loader:
-        return "Proton (Steam)"
+    # CrossOver / Bottles / Heroic / Lutris are identified by their own
+    # variables or by their wine-binary path, independent of the Proton
+    # runner underneath (Heroic+UMU still shows as Heroic).
     if "CX_BOTTLE" in proc_env or "CX_ROOT" in proc_env or "CX_OFFICE" in proc_env \
             or "cxoffice" in loader:
         return "CrossOver"
@@ -185,6 +200,19 @@ def _detect_launcher(proc_env: dict[str, str], wine_bin: str) -> str:
         return "Heroic"
     if any(k.startswith("LUTRIS") for k in proc_env) or "lutris" in loader:
         return "Lutris"
+    # UMU is the Proton runner Heroic/Lutris now default to for non-Steam
+    # titles; it sets STEAM_COMPAT_* exactly like Steam, so distinguish it
+    # by its own UMU_* variables or by the runner path before falling back
+    # to "Proton (Steam)".
+    if any(k.startswith("UMU") for k in proc_env) or "/umu" in loader or "umu" in loader:
+        return "Proton (UMU)"
+    if "STEAM_COMPAT_DATA_PATH" in proc_env or "STEAM_COMPAT_APP_ID" in proc_env \
+            or "steamm" in loader or "/proton" in loader or "proton" in loader:
+        return "Proton (Steam)"
+    # The Epic Games Launcher itself is a Windows app run under Wine; it is
+    # surfaced as the launcher only when its own variables are present.
+    if any(k.startswith("EPIC") for k in proc_env) or "epicgames" in loader:
+        return "Epic Games"
     if "FLATPAK_ID" in proc_env:
         return "Flatpak Wine"
     return "Wine"

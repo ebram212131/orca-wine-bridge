@@ -139,6 +139,47 @@ class LauncherDetectionTests(unittest.TestCase):
             "Proton (Steam)",
         )
 
+    def test_umu_runner_distinguished_from_steam(self):
+        # UMU sets STEAM_COMPAT_* like Steam; it must be reported as the UMU
+        # runner, not as Steam, when its own UMU_* variables are present.
+        self.assertEqual(
+            wine_env._detect_launcher(
+                {"STEAM_COMPAT_DATA_PATH": "/c/1", "UMU_RUNTIME": "sniper"},
+                "/usr/bin/wine",
+            ),
+            "Proton (UMU)",
+        )
+
+    def test_heroic_via_umu_still_reported_as_heroic(self):
+        # Heroic runs non-Steam titles through UMU; the launcher wins over
+        # the runner, so it shows as Heroic, not Proton (UMU).
+        self.assertEqual(
+            wine_env._detect_launcher(
+                {"HEROIC_GAME": "x", "STEAM_COMPAT_DATA_PATH": "/c/1", "UMU_RUNTIME": "sniper"},
+                "/usr/bin/wine",
+            ),
+            "Heroic",
+        )
+
+    def test_epic_games_launcher_detected(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"EPIC_GAMES_LAUNCHER": "1"}, "/usr/bin/wine"),
+            "Epic Games",
+        )
+
+    def test_epic_legendary_umu_tunables_forwarded(self):
+        out = wine_env._forward_env({
+            "EPIC_GAMES_USER": "u",
+            "LEGENDARY_CONFIG": "/l",
+            "UMU_RUNTIME": "sniper",
+            "GAMESCOPE_HDR": "1",
+            "MANGOHUD_CONFIG": "fps",
+            "GAMEMODE_PRI": "1",
+        })
+        for k in ("EPIC_GAMES_USER", "LEGENDARY_CONFIG", "UMU_RUNTIME",
+                  "GAMESCOPE_HDR", "MANGOHUD_CONFIG", "GAMEMODE_PRI"):
+            self.assertIn(k, out, f"{k} should be forwarded")
+
     def test_crossover_detected_from_cx_bottle(self):
         self.assertEqual(
             wine_env._detect_launcher({"CX_BOTTLE": "win98"}, "/usr/bin/wine"),
