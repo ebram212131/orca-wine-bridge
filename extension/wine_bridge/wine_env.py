@@ -461,6 +461,84 @@ def _environ_readable(pid: int) -> bool:
         return False
 
 
+def _merge_ancestor_wine_vars(pid: int, proc_env: dict[str, str]) -> dict[str, str]:
+    """Fill in Wine toolchain variables from ancestor processes.
+
+    The game-exe process usually carries ``WINEPREFIX`` and
+    ``STEAM_COMPAT_DATA_PATH`` but NOT ``WINELOADER``/``WINEDLLPATH``/
+    ``WINESERVER`` — those live on the wine loader / launcher-script ancestor
+    that spawned it. Without them the resolver fell back to the *system* wine,
+    which cannot talk to the running Proton wineserver, so the agent never
+    came up. This walks the parent tree and merges in any of the forwarded
+    Wine/Proton/runtime variables that the focused process lacks, so the
+    supervisor launches with the launcher's real loader, DLL path, and server.
+    """
+    missing = {k for k in _ENV_FORWARD_EXACT if k not in proc_env}
+    if not missing:
+        return proc_env
+    merged = dict(proc_env)
+    seen = {pid}
+    cur = pid
+    for _ in range(16):
+        if not missing:
+            break
+        ppid = _read_proc_ppid(cur)
+        if ppid <= 0 or ppid in seen:
+            break
+        seen.add(ppid)
+        penv = _read_proc_environ(ppid)
+        if penv:
+            for key in list(missing):
+                if key in penv:
+                    merged[key] = penv[key]
+                    missing.discard(key)
+        cur = ppid
+    return merged
+
+
+def _find_proton_wine_in_steam(proc_env: dict[str, str]) -> str | None:
+    """Locate a Proton wine binary when WINELOADER is unavailable everywhere.
+
+    Tries ``STEAM_COMPAT_TOOL_PATHS`` (Steam/UMU point this at the Proton
+    install) first, then scans every Steam library's ``steamapps/common`` for
+    a ``Proton*/files/bin/wine*`` install, preferring the most recently used.
+    """
+    tool_paths = proc_env.get("STEAM_COMPAT_TOOL_PATHS", "")
+    for tp in tool_paths.split(":"):
+        tp = tp.strip()
+        if not tp:
+            continue
+        for cand in ("files/bin/wine64", "files/bin/wine", "bin/wine64", "bin/wine"):
+            p = os.path.join(tp, cand)
+            if os.path.exists(p):
+                return p
+    best: str | None = None
+    best_mtime = 0.0
+    for root in _steam_library_roots():
+        common = os.path.join(root, "steamapps", "common")
+        if not os.path.isdir(common):
+            continue
+        try:
+            entries = os.listdir(common)
+        except OSError:
+            continue
+        for name in entries:
+            if "proton" not in name.lower():
+                continue
+            for cand in ("files/bin/wine64", "files/bin/wine"):
+                p = os.path.join(common, name, cand)
+                if os.path.exists(p):
+                    try:
+                        m = os.path.getmtime(p)
+                    except OSError:
+                        m = 0.0
+                    if m > best_mtime:
+                        best_mtime = m
+                        best = p
+                    break
+    return best
+
+
 
 def _collect_wine_env(pid: int) -> dict[str, str]:
     """Wine/launcher environment for ``pid``, walking the parent tree if needed.
@@ -584,10 +662,28 @@ def inspect_wine_process(pid: int, default_prefix: str = "~/.wine") -> WineProce
     environ_ok = _has_wine_env(proc_env)
     method = "environ" if environ_ok else "fallback"
     if environ_ok:
+        # The focused process's environ has Wine markers, but it may still
+        # lack WINELOADER/WINEDLLPATH/WINESERVER (those often live on the
+        # wine-loader/launcher ancestor). Merge them in from ancestors so the
+        # resolver picks the launcher's real wine binary instead of the
+        # system wine — otherwise the system wine cannot reach the running
+        # Proton wineserver and the agent never comes up.
+        proc_env = _merge_ancestor_wine_vars(pid, proc_env)
         wine_prefix = _derive_prefix(proc_env, default_prefix)
         wine_bin = _resolve_wine_bin(proc_env)
+        # Final guard: if we STILL ended up at the system wine on a Proton
+        # prefix, locate the Proton wine binary from the Steam install.
+        sys_wine = shutil.which("wine") or "/usr/bin/wine"
+        if (not wine_bin or wine_bin == sys_wine) and (
+            "STEAM_COMPAT_DATA_PATH" in proc_env or "compatdata" in proc_env.get("WINEPREFIX", "")
+        ):
+            proton_wine = _find_proton_wine_in_steam(proc_env)
+            if proton_wine:
+                wine_bin = proton_wine
+                method = "environ+proton-scan"
     else:
         # environ blocked/stripped — recover from ptrace-safe proc files.
+        proc_env = _merge_ancestor_wine_vars(pid, proc_env)
         wine_bin = _resolve_wine_bin(proc_env)
         loader_from_cmd = _wineloader_from_cmdline(cmdline)
         if loader_from_cmd and (not wine_bin
@@ -599,6 +695,13 @@ def inspect_wine_process(pid: int, default_prefix: str = "~/.wine") -> WineProce
             wine_prefix = _find_active_steam_prefix(wine_bin)
         if not wine_prefix:
             wine_prefix = _derive_prefix(proc_env, default_prefix)
+        sys_wine = shutil.which("wine") or "/usr/bin/wine"
+        if (not wine_bin or wine_bin == sys_wine) and (
+            "STEAM_COMPAT_DATA_PATH" in proc_env or "compatdata" in proc_env.get("WINEPREFIX", "")
+        ):
+            proton_wine = _find_proton_wine_in_steam(proc_env)
+            if proton_wine:
+                wine_bin = proton_wine
     display = proc_env.get("DISPLAY") or os.environ.get("DISPLAY")
     wayland_display = proc_env.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     launch_env = _forward_env(proc_env)
@@ -612,6 +715,8 @@ def inspect_wine_process(pid: int, default_prefix: str = "~/.wine") -> WineProce
     _debug_log(
         f"inspect pid={pid} method={method} environ_readable={_environ_readable(pid)} "
         f"prefix={wine_prefix} wine_bin={wine_bin} launcher={launcher} "
+        f"wineloader_env={'yes' if proc_env.get('WINELOADER') else 'no'} "
+        f"winedllpath_env={'yes' if proc_env.get('WINEDLLPATH') else 'no'} "
         f"cmdline0={cmdline[0] if cmdline else ''}"
     )
     return WineProcessInfo(

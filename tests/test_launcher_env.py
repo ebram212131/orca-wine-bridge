@@ -400,6 +400,127 @@ class PtraceFallbackTests(unittest.TestCase):
             shutil.rmtree(lib, ignore_errors=True)
 
 
+class AncestorMergeTests(unittest.TestCase):
+    """WINELOADER/WINEDLLPATH/WINESERVER are recovered from ancestor processes
+    when the focused game-exe process lacks them (the real Steam/Proton bug)."""
+
+    def test_merge_fills_wineloader_from_parent(self):
+        # Focused pid has WINEPREFIX + STEAM_COMPAT_DATA_PATH but NO WINELOADER;
+        # the parent has WINELOADER + WINEDLLPATH. The merge must pull them in.
+        environ_map = {
+            100: {"WINEPREFIX": "/pfx", "STEAM_COMPAT_DATA_PATH": "/c"},
+            99: {"WINELOADER": "/proton/files/bin/wine",
+                 "WINEDLLPATH": "/proton/files/lib64/wine",
+                 "WINESERVER": "/proton/files/bin/wineserver"},
+        }
+        ppid_map = {100: 99, 99: 1}
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            merged = wine_env._merge_ancestor_wine_vars(100, environ_map[100])
+        self.assertEqual(merged["WINELOADER"], "/proton/files/bin/wine")
+        self.assertEqual(merged["WINEDLLPATH"], "/proton/files/lib64/wine")
+        self.assertEqual(merged["WINESERVER"], "/proton/files/bin/wineserver")
+        # Original focused vars preserved.
+        self.assertEqual(merged["WINEPREFIX"], "/pfx")
+
+    def test_merge_does_not_overwrite_present_vars(self):
+        # If the focused process already has WINELOADER, the ancestor's value
+        # must NOT clobber it.
+        environ_map = {
+            100: {"WINEPREFIX": "/pfx", "WINELOADER": "/my-wine"},
+            99: {"WINELOADER": "/ancestor-wine"},
+        }
+        ppid_map = {100: 99, 99: 1}
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            merged = wine_env._merge_ancestor_wine_vars(100, environ_map[100])
+        self.assertEqual(merged["WINELOADER"], "/my-wine")
+
+    def test_merge_walks_multiple_ancestors(self):
+        # WINELOADER two levels up; WINEDLLPATH one level up.
+        environ_map = {
+            100: {"WINEPREFIX": "/pfx"},
+            99: {"WINEDLLPATH": "/dll"},
+            98: {"WINELOADER": "/loader"},
+        }
+        ppid_map = {100: 99, 99: 98, 98: 1}
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            merged = wine_env._merge_ancestor_wine_vars(100, environ_map[100])
+        self.assertEqual(merged["WINELOADER"], "/loader")
+        self.assertEqual(merged["WINEDLLPATH"], "/dll")
+
+    def test_inspect_uses_ancestor_wineloader_so_not_system_wine(self):
+        """End-to-end: the focused game process has STEAM_COMPAT_DATA_PATH but
+        no WINELOADER; inspect_wine_process must resolve the Proton wine binary
+        from the parent, NOT fall back to /usr/bin/wine."""
+        import tempfile
+        import shutil
+        proton = tempfile.mkdtemp(prefix="proton-")
+        wine_bin = os.path.join(proton, "files", "bin", "wine")
+        os.makedirs(os.path.dirname(wine_bin), exist_ok=True)
+        with open(wine_bin, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        pfx = tempfile.mkdtemp(prefix="pfx-")
+        try:
+            environ_map = {
+                100: {"WINEPREFIX": pfx, "STEAM_COMPAT_DATA_PATH": os.path.dirname(pfx),
+                      "DISPLAY": ":0"},
+                99: {"WINELOADER": wine_bin, "WINEDLLPATH": proton + "/lib",
+                     "PATH": "/usr/bin"},
+            }
+            ppid_map = {100: 99, 99: 1}
+            with mock.patch.object(wine_env, "_read_proc_environ",
+                                   side_effect=lambda pid: environ_map.get(pid, {})), \
+                    mock.patch.object(wine_env, "_read_proc_ppid",
+                                      side_effect=lambda pid: ppid_map.get(pid, 0)), \
+                    mock.patch.object(wine_env, "_read_proc_cmdline", return_value=["game.exe"]), \
+                    mock.patch.object(wine_env, "_find_proton_wine_in_steam", return_value=None):
+                info = wine_env.inspect_wine_process(100)
+            assert info is not None
+            self.assertEqual(info.wine_bin, wine_bin)
+            self.assertEqual(info.env["WINELOADER"], wine_bin)
+            self.assertEqual(info.env["WINEDLLPATH"], proton + "/lib")
+        finally:
+            shutil.rmtree(proton, ignore_errors=True)
+            shutil.rmtree(pfx, ignore_errors=True)
+
+    def test_proton_wine_scan_finds_install(self):
+        import tempfile
+        import shutil
+        steam = tempfile.mkdtemp(prefix="steam-")
+        proton = os.path.join(steam, "steamapps", "common", "Proton 9")
+        wb = os.path.join(proton, "files", "bin", "wine64")
+        os.makedirs(os.path.dirname(wb), exist_ok=True)
+        with open(wb, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        try:
+            with mock.patch.object(wine_env, "_steam_library_roots", return_value=[steam]):
+                self.assertEqual(wine_env._find_proton_wine_in_steam({}), wb)
+            # STEAM_COMPAT_TOOL_PATHS wins over the scan.
+            tp = tempfile.mkdtemp(prefix="tool-")
+            wb2 = os.path.join(tp, "files", "bin", "wine")
+            os.makedirs(os.path.dirname(wb2), exist_ok=True)
+            with open(wb2, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            try:
+                with mock.patch.object(wine_env, "_steam_library_roots", return_value=[steam]):
+                    self.assertEqual(
+                        wine_env._find_proton_wine_in_steam({"STEAM_COMPAT_TOOL_PATHS": tp}),
+                        wb2,
+                    )
+            finally:
+                shutil.rmtree(tp, ignore_errors=True)
+        finally:
+            shutil.rmtree(steam, ignore_errors=True)
+
+
 class WaylandDetectionTests(unittest.TestCase):
     """Pure-Wayland compositor CLIs (hyprctl / swaymsg) yield a focused PID."""
 
