@@ -214,7 +214,6 @@ class ExtensionTests(unittest.TestCase):
             [
                 "",
                 "enabled",
-                "auto-launch",
                 "x11-watcher",
                 "speech-events",
                 "braille-events",
@@ -386,28 +385,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(self.ext._procs, {})
         self.assertEqual(self.ext._clients, {})
 
-    def test_wine_focus_opt_out_waits_for_orca_shift_w(self):
-        """With auto-launch off the bridge only WAITS on Wine focus."""
-        captured = []
-        self.ext._ensure_client = lambda info, launch=True: captured.append(launch) or None
-        self.ext.settings.set("auto-launch", False)
-        info = WineProcessInfo(
-            pid=0,
-            wine_prefix="/tmp/fakeprefix",
-            display=None,
-            wayland_display=None,
-            wine_bin="wine",
-            sock_path="/tmp/fakeprefix.sock",
-        )
-        self.ext._activate_wine_prefix(info)
-        self.assertEqual(captured, [False])
-        self.assertEqual(self.ext._procs, {})
-        self.assertIn("Orca Shift W", _present_log(self.ext)[-1])
-        # The hint is announced once per prefix, not on every focus change.
-        self.ext._activate_wine_prefix(info)
-        self.assertEqual(len(_present_log(self.ext)), 1)
-
-    def test_auto_launch_is_on_by_default(self):
+    def test_wine_focus_launches_agent_automatically(self):
         """Linda mechanism: a focused Wine window means its prefix is up, so
         the agent starts inside it automatically — no setting needed."""
         captured = []
@@ -424,40 +402,8 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(captured, [True])
         self.assertEqual(_present_log(self.ext), [])  # no waiting hint
 
-    def test_toggle_starts_agent_on_demand(self):
-        self.ext.on_ready()
-        captured = []
-
-        class FakeClient:
-            connected = True
-
-            @staticmethod
-            def get_focus():
-                return {"name": "OK", "role": 0x2B, "states": 0}
-
-            @staticmethod
-            def close() -> None:
-                return None
-
-        def fake_ensure(info, launch=True):
-            captured.append(launch)
-            client = FakeClient()
-            self.ext._clients[info.wine_prefix] = client
-            return client
-
-        self.ext._ensure_client = fake_ensure
-        self.ext._active_prefix = "/tmp/fakeprefix"
-        self.ext._active_linux_pid = 0
-        self.ext.toggle_bridge()
-        self.assertEqual(captured, [True])
-        self.assertTrue(self.ext._bridging_active)  # still running
-        self.assertIn("OK, push button", _speak_log(self.ext))
-        # Second press with the agent connected stops the bridge.
-        self.ext.toggle_bridge()
-        self.assertFalse(self.ext._bridging_active)
-        self.assertFalse(self.ext.settings.get("enabled"))
-
-    def test_toggle_stops_when_no_wine_window(self):
+    def test_toggle_stops_active_bridge(self):
+        """Orca+Shift+W is a plain toggle: pressed while active, it stops."""
         self.ext.on_ready()
         self.ext._active_prefix = None
         self.ext.toggle_bridge()

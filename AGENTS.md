@@ -71,8 +71,9 @@ behaviour, match that reference.
    booted the prefix all by itself — that is gone on purpose. The start
    mechanism mirrors the Linda add-on: the watcher tracks focus only, and
    the agents join a prefix the moment one of its windows gets focus (its
-   prefix is provably up then; `auto-launch` on by default, with
-   Orca+Shift+W as the on-demand fallback). Do not reintroduce any startup
+   prefix is provably up then). `Orca+Shift+W` is a plain on/off toggle of
+   the whole bridge — launching agents is never bound to a keypress. Do
+   not reintroduce any startup
    preflight or anything else that runs Wine before a Wine window exists.
 
 ## Build / test / package

@@ -38,9 +38,7 @@ Same as the original add-on:
    orca --approve-extension wine_bridge
    ```
    Alternatively, open Orca Preferences → **User Extensions** and approve `wine_bridge` there (this is the recommended way, and it also lets you enable/disable it later).
-4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."** The bridge is running and watching, but it never starts Wine itself: starting Orca does not bring `~/.wine` (or any prefix) up. The moment a Wine window gets focus — its prefix is already up then — the agent starts inside that prefix automatically and Orca begins announcing the application's controls. Pressing Orca+Shift+W while the agent is connected stops the bridge.
-
-   If you prefer on-demand control instead (agents start only when you press Orca+Shift+W), turn off **"Automatically start the bridge inside Wine prefixes that are running"** in the extension settings, or run `dconf write /org/gnome/orca/default/extensions/wine-bridge/settings "{'auto-launch': <false>}"`.
+4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."** The bridge is running and watching, but it never starts Wine itself: starting Orca does not bring `~/.wine` (or any prefix) up. The moment a Wine window gets focus — its prefix is already up then — the agent starts inside that prefix automatically and Orca begins announcing the application's controls. Orca+Shift+W simply toggles the whole bridge on and off ("Wine accessibility bridge enabled/disabled.").
 
 ### From source
 
@@ -127,7 +125,7 @@ All commands appear in Orca Preferences → Keybindings under the **Wine Bridge*
 
 | Command | Default key | Action |
 | --- | --- | --- |
-| `toggle_wine_bridge` | Orca+Shift+W | While a Wine window is focused and no agent runs yet, starts the bridge agent inside that prefix on demand. Pressed again while the agent is connected (or with no Wine window focused), stops the bridge. |
+| `toggle_wine_bridge` | Orca+Shift+W | Simply toggles the whole bridge on and off. Agents themselves are launched only when a Wine window is focused — never on keypress alone. |
 | `report_wine_bridge_status` | Orca+Shift+B | Announces bridge state, agent connections, agent version, active prefix, and whether the focused window is Wine. |
 | `refresh_wine_focus` | Orca+Shift+F | Re-reads the focused control from the agent and announces it again. |
 
@@ -145,7 +143,6 @@ dconf write /org/gnome/orca/default/extensions/wine-bridge/settings \
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch for the bridge (toggle with Orca+Shift+W). |
-| `auto-launch` | `true` | On by default: the moment a Wine/Proton window gets focus (its prefix is already up), the agents start inside it automatically — the Linda add-on's start mechanism. Set false to require Orca+Shift+W on demand. Either way the bridge never starts Wine itself. |
 | `x11-watcher` | `true` | Use the `xprop -root -spy` active-window watcher. |
 | `speech-events` | `true` | Speak Wine application events. |
 | `braille-events` | `true` | Display Wine application events on the braille display. |

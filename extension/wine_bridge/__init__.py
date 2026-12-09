@@ -14,8 +14,8 @@ preflight, nothing is ever run against ``~/.wine`` (or any prefix) while
 Orca is coming up. It copies the start mechanism of the original linda
 NVDA add-on one to one: the watcher only tracks the focused window, and
 the moment a Wine/Proton window gets focus — so its prefix is already up
-— the agents start inside that prefix automatically. Turn off the
-``auto-launch`` preference to require ``Orca+Shift+W`` instead.
+— the agents start inside that prefix automatically. ``Orca+Shift+W``
+simply toggles the whole bridge on and off.
 
 Everything this extension uses is part of the documented Orca 51
 user-extension API (``docs/user-extensions.md``): the ``Extension`` base
@@ -310,7 +310,6 @@ class WineBridge(Extension):
         self._spy_proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._bridging_active = False
-        self._no_agent_announced: set[str] = set()
         super().__init__()
         log.info("WineBridge: extension initialized (agent=%s, version=%s)", _AGENT_EXE, BRIDGE_VERSION)
 
@@ -323,8 +322,7 @@ class WineBridge(Extension):
 
         The bridge runs and watches, but it never starts Wine itself: agents
         come up only inside prefixes that are already running (a focused
-        Wine window proves the prefix is up). ``auto-launch`` off requires
-        Orca+Shift+W instead.
+        Wine window proves the prefix is up).
         """
         if self.settings.get("enabled", default=True):
             self._start_bridging()
@@ -374,72 +372,21 @@ class WineBridge(Extension):
         ]
 
     def toggle_bridge(self) -> bool:
+        """Orca+Shift+W: simply toggle the whole bridge on and off.
+
+        Launching agents is never done here: the watcher only launches an
+        agent when a Wine window is focused, so launching always happens
+        with the focused window and never brings a prefix up on its own.
+        """
         if self._bridging_active:
-            # Bridge already runs: Orca+Shift+W now means "start the agent for
-            # the focused Wine prefix on demand"; only when there is no Wine
-            # window to serve does it tear the bridge down.
-            if self._start_agent_on_demand():
-                return True
             self._stop_bridging()
             self.settings.set("enabled", False)
             self.controller.present_message_internal("Wine accessibility bridge disabled.")
         else:
             self._start_bridging()
             self.settings.set("enabled", True)
-            self._start_agent_on_demand()
             self.controller.present_message_internal("Wine accessibility bridge enabled.")
         return True
-
-    def _start_agent_on_demand(self) -> bool:
-        """Start (or attach to) the agent for the currently focused Wine prefix.
-
-        Returns True when the request was handled for a Wine window, False
-        when no Wine window is focused (callers fall back to their usual
-        behaviour, e.g. stopping the bridge).
-        """
-        prefix = self._active_prefix
-        if not prefix:
-            wid, _pid, _cls = _get_x11_active_window_info()
-            if wid:
-                self._handle_active_wid(wid)  # tracks focus; with auto-launch off it only attaches
-            prefix = self._active_prefix
-        if not prefix:
-            return False
-        existing = self._clients.get(prefix)
-        if existing is not None and existing.connected:
-            # The bridge already serves this prefix: let the caller stop it.
-            return False
-        info = self._wine_info_for_prefix(prefix)
-        if info is None:
-            return False
-        client = self._ensure_client(info, launch=True)
-        if client is None:
-            self.controller.present_message_internal(
-                "Could not start the Wine bridge agent for this prefix."
-            )
-            return True
-        self._no_agent_announced.discard(info.wine_prefix)
-        self._active_prefix = info.wine_prefix
-        node = client.get_focus()
-        if node:
-            self._present_node("focus", node)
-        return True
-
-    def _wine_info_for_prefix(self, prefix: str) -> WineProcessInfo | None:
-        """Rebuild a WineProcessInfo for a tracked prefix (on-demand launch)."""
-        pid = self._active_linux_pid if self._active_prefix == prefix else 0
-        if pid > 0:
-            info = inspect_wine_process(pid)
-            if info is not None and info.wine_prefix == prefix:
-                return info
-        return WineProcessInfo(
-            pid=pid,
-            wine_prefix=prefix,
-            display=os.environ.get("DISPLAY"),
-            wayland_display=os.environ.get("WAYLAND_DISPLAY"),
-            wine_bin=shutil.which("wine") or "/usr/bin/wine",
-            sock_path=sock_for_prefix(prefix),
-        )
 
     def report_status(self) -> bool:
         clients = sum(1 for client in self._clients.values() if client.connected)
@@ -487,11 +434,6 @@ class WineBridge(Extension):
             ExtensionPreference.boolean(
                 "enabled",
                 "Enable the Wine and Proton bridge",
-                True,
-            ),
-            ExtensionPreference.boolean(
-                "auto-launch",
-                "Automatically start the bridge inside Wine prefixes that are running (otherwise Orca+Shift+W)",
                 True,
             ),
             ExtensionPreference.boolean(
@@ -731,21 +673,10 @@ class WineBridge(Extension):
         self._active_linux_pid = info.pid
         # A focused Wine window proves its prefix is already up, so launching
         # the agent here joins the prefix — it never brings one up. This is
-        # the linda add-on's start mechanism: launch on focus, automatically
-        # (auto-launch, on by default; off requires Orca+Shift+W instead).
-        client = self._ensure_client(
-            info, launch=self.settings.get("auto-launch", default=True)
-        )
+        # the linda add-on's start mechanism: launch on focus, automatically.
+        client = self._ensure_client(info, launch=True)
         if client is None:
-            if self.settings.get("auto-launch", default=True):
-                return
-            if info.wine_prefix not in self._no_agent_announced:
-                self._no_agent_announced.add(info.wine_prefix)
-                self.controller.present_message_internal(
-                    "Wine window focused. Press Orca Shift W to start the bridge in this prefix."
-                )
             return
-        self._no_agent_announced.discard(info.wine_prefix)
         focus_node = client.get_focus()
         if focus_node:
             log.info(
