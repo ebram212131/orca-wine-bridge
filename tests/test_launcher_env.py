@@ -1,0 +1,270 @@
+"""Universal launcher support tests for wine_env.py — run anywhere, no Wine/desktop.
+
+These lock in CrossOver (CX_BOTTLE/CX_ROOT) prefix and wine-binary
+detection, the parent-process env walk that recovers Wine variables when the
+focused process stripped them, launcher identification, and that
+Bottles/Heroic/Lutris/Flatpak tunables are forwarded.
+
+    python3 tests/test_launcher_env.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests", "stubs"))
+sys.path.insert(0, os.path.join(ROOT, "extension"))
+
+import orca  # noqa: E402,F401  (stub, must be imported before wine_bridge)
+import gi  # noqa: E402,F401  (stub)
+
+from wine_bridge import wine_env  # noqa: E402
+
+
+class CrossoverTests(unittest.TestCase):
+    """CrossOver bottles under ~/.cxoffice/<name>/ are detected as prefixes."""
+
+    def test_cx_bottle_derives_prefix_from_cxroot(self):
+        import tempfile
+        import shutil
+        root = tempfile.mkdtemp(prefix="cxroot-")
+        bottle = "win98"
+        bottle_dir = os.path.join(root, bottle)
+        os.makedirs(bottle_dir, exist_ok=True)
+        try:
+            self.assertEqual(
+                wine_env._derive_prefix({"CX_BOTTLE": bottle, "CX_ROOT": root}, "~/.wine"),
+                bottle_dir,
+            )
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_cx_bottle_default_root_is_home_cxoffice(self):
+        import tempfile
+        import shutil
+        # Point HOME at a temp dir so ~/.cxoffice is controlled.
+        home = tempfile.mkdtemp(prefix="cxhome-")
+        bottle_dir = os.path.join(home, ".cxoffice", "mybottle")
+        os.makedirs(bottle_dir, exist_ok=True)
+        try:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(
+                    wine_env._derive_prefix({"CX_BOTTLE": "mybottle"}, "~/.wine"),
+                    bottle_dir,
+                )
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_cx_absolute_bottle_used_as_is(self):
+        import tempfile
+        import shutil
+        bottle_dir = tempfile.mkdtemp(prefix="cxbottle-")
+        try:
+            self.assertEqual(
+                wine_env._derive_prefix({"CX_BOTTLE": bottle_dir}, "~/.wine"),
+                bottle_dir,
+            )
+        finally:
+            shutil.rmtree(bottle_dir, ignore_errors=True)
+
+    def test_cx_marks_wine_process(self):
+        with mock.patch.object(wine_env, "_read_proc_environ", return_value={
+            "CX_BOTTLE": "win98", "CX_ROOT": "/opt/cxoffice",
+        }), mock.patch.object(wine_env, "_read_proc_comm", return_value="cxuihost.exe"), \
+                mock.patch.object(wine_env, "_read_proc_cmdline", return_value=[]):
+            self.assertTrue(wine_env.is_wine_process(999))
+
+    def test_cx_env_forwarded(self):
+        out = wine_env._forward_env({"CX_BOTTLE": "win98", "CX_ROOT": "/opt/cxoffice"})
+        self.assertEqual(out["CX_BOTTLE"], "win98")
+        self.assertEqual(out["CX_ROOT"], "/opt/cxoffice")
+
+
+class ParentWalkTests(unittest.TestCase):
+    """Wine variables are recovered from an ancestor when the focused pid lacks them."""
+
+    def test_collect_walks_to_parent_with_wine_env(self):
+        # pid 100 has no Wine env; its parent pid 99 has WINEPREFIX.
+        environ_map = {
+            100: {"HOME": "/h", "PATH": "/usr/bin"},
+            99: {"WINEPREFIX": "/recovered/pfx", "WINELOADER": "/w/wine"},
+        }
+        ppid_map = {100: 99, 99: 1}
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            env = wine_env._collect_wine_env(100)
+        self.assertEqual(env.get("WINEPREFIX"), "/recovered/pfx")
+        self.assertEqual(env.get("WINELOADER"), "/w/wine")
+
+    def test_collect_returns_focused_env_when_no_ancestor_has_wine(self):
+        environ_map = {
+            100: {"HOME": "/h"},
+            99: {"PATH": "/usr/bin"},
+            1: {"HOME": "/root"},
+        }
+        ppid_map = {100: 99, 99: 1}
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            env = wine_env._collect_wine_env(100)
+        # No Wine markers anywhere up the tree: the focused pid's env is
+        # returned as-is so the caller can still derive a default prefix.
+        self.assertEqual(env, {"HOME": "/h"})
+
+    def test_collect_caps_walk_and_avoids_loops(self):
+        # A pathological tree where ppid points back to itself; must not loop.
+        environ_map = {100: {"HOME": "/h"}, 99: {"PATH": "/usr/bin"}}
+        ppid_map = {100: 99, 99: 99}  # parent points to itself (loop)
+        with mock.patch.object(wine_env, "_read_proc_environ",
+                               side_effect=lambda pid: environ_map.get(pid, {})), \
+                mock.patch.object(wine_env, "_read_proc_ppid",
+                                  side_effect=lambda pid: ppid_map.get(pid, 0)):
+            env = wine_env._collect_wine_env(100)
+        self.assertEqual(env, {"HOME": "/h"})
+
+
+class LauncherDetectionTests(unittest.TestCase):
+    """The launcher label is best-effort and drives only the status report."""
+
+    def test_proton_detected_from_steam_compat(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"STEAM_COMPAT_DATA_PATH": "/c/1"}, "/usr/bin/wine"),
+            "Proton (Steam)",
+        )
+
+    def test_crossover_detected_from_cx_bottle(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"CX_BOTTLE": "win98"}, "/usr/bin/wine"),
+            "CrossOver",
+        )
+
+    def test_bottles_detected_from_bottle_env(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"BOTTLE": "gaming"}, "/usr/bin/wine"),
+            "Bottles",
+        )
+
+    def test_heroic_detected_from_prefix(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"HEROIC_GAME": "x"}, "/usr/bin/wine"),
+            "Heroic",
+        )
+
+    def test_lutris_detected_from_prefix(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"LUTRIS_GAME": "x"}, "/usr/bin/wine"),
+            "Lutris",
+        )
+
+    def test_flatpak_detected_from_flatpak_id(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"FLATPAK_ID": "com.usebottles.bottles"}, "/usr/bin/wine"),
+            "Flatpak Wine",
+        )
+
+    def test_plain_wine_default(self):
+        self.assertEqual(
+            wine_env._detect_launcher({"WINEPREFIX": "/p"}, "/usr/bin/wine"),
+            "Wine",
+        )
+
+
+class ForwardCoverageTests(unittest.TestCase):
+    """Bottles/Heroic/Lutris/Flatpak/CX tunables are forwarded."""
+
+    def setUp(self):
+        self._patch = mock.patch.dict(os.environ, {}, clear=True)
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+
+    def test_all_launcher_tunables_forwarded(self):
+        proc_env = {
+            "BOTTLE": "gaming",
+            "BOTTLE_RUNNER": "soda",
+            "HEROIC_DOWNLOADS_PATH": "/h",
+            "LUTRIS_GAME": "x",
+            "FLATPAK_ID": "com.bottles",
+            "FLATPAK_SANDBOX_DIR": "/s",
+            "CX_BOTTLE": "win98",
+            "CX_DEBUG": "1",
+        }
+        out = wine_env._forward_env(proc_env)
+        for key, value in proc_env.items():
+            self.assertEqual(out[key], value, f"{key} should be forwarded")
+
+    def test_ld_preload_still_dropped(self):
+        out = wine_env._forward_env({"LD_PRELOAD": "/lib/overlay.so", "BOTTLE": "x"})
+        self.assertNotIn("LD_PRELOAD", out)
+        self.assertEqual(out["BOTTLE"], "x")
+
+
+class InspectLauncherTests(unittest.TestCase):
+    """inspect_wine_process surfaces the launcher and forwards CX env."""
+
+    def test_crossover_prefix_and_launcher_captured(self):
+        import tempfile
+        import shutil
+        root = tempfile.mkdtemp(prefix="cxroot-")
+        bottle_dir = os.path.join(root, "win98")
+        os.makedirs(bottle_dir, exist_ok=True)
+        fake_cx_wine = os.path.join(root, "bin", "wine")
+        os.makedirs(os.path.dirname(fake_cx_wine), exist_ok=True)
+        with open(fake_cx_wine, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        try:
+            cx_env = {
+                "CX_BOTTLE": "win98",
+                "CX_ROOT": root,
+                "DISPLAY": ":0",
+                "PATH": "/usr/bin",
+            }
+            with mock.patch.object(wine_env, "_read_proc_environ", return_value=cx_env), \
+                    mock.patch.object(wine_env, "_read_proc_ppid", return_value=0):
+                info = wine_env.inspect_wine_process(1234)
+            assert info is not None
+            self.assertEqual(info.wine_prefix, bottle_dir)
+            # CrossOver wine binary is found via the well-known candidate list.
+            self.assertEqual(info.wine_bin, fake_cx_wine)
+            self.assertEqual(info.launcher, "CrossOver")
+            # CX vars are forwarded to the supervisor/deploy commands.
+            self.assertEqual(info.env["CX_BOTTLE"], "win98")
+            self.assertEqual(info.env["CX_ROOT"], root)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_parent_walk_used_when_focused_pid_lacks_wine_env(self):
+        import tempfile
+        import shutil
+        pfx = tempfile.mkdtemp(prefix="parentwalk-pfx-")
+        try:
+            environ_map = {
+                100: {"DISPLAY": ":0", "PATH": "/usr/bin"},  # focused, no wine
+                99: {"WINEPREFIX": pfx, "WINELOADER": "/w/wine",
+                     "STEAM_COMPAT_DATA_PATH": os.path.dirname(pfx),
+                     "STEAM_COMPAT_APP_ID": "7"},
+            }
+            ppid_map = {100: 99, 99: 1}
+            with mock.patch.object(wine_env, "_read_proc_environ",
+                                   side_effect=lambda pid: environ_map.get(pid, {})), \
+                    mock.patch.object(wine_env, "_read_proc_ppid",
+                                      side_effect=lambda pid: ppid_map.get(pid, 0)):
+                info = wine_env.inspect_wine_process(100)
+            assert info is not None
+            self.assertEqual(info.wine_prefix, pfx)
+            self.assertEqual(info.launcher, "Proton (Steam)")
+            self.assertEqual(info.env["STEAM_COMPAT_APP_ID"], "7")
+        finally:
+            shutil.rmtree(pfx, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

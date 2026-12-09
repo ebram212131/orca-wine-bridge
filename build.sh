@@ -165,6 +165,8 @@ check_python() {
         python3 -m py_compile "$EXT_SRC/__init__.py" "$EXT_SRC/client.py" \
                 "$EXT_SRC/presentation.py" "$EXT_SRC/wine_env.py" "$EXT_SRC/bridge_version.py"
         python3 tests/test_extension_unit.py
+        python3 tests/test_proton_env.py
+        python3 tests/test_launcher_env.py
         if [[ -x "$SOCK_BIN" ]]; then
                 python3 tests/test_sock_routing.py
         fi

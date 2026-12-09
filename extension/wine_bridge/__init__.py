@@ -71,8 +71,16 @@ _UIA64_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy64.dll")
 _UIA32_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy32.dll")
 
 
-def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
+def _deploy_controller_dlls(
+    wine_prefix: str, wine_bin: str = "wine", prefix_env: dict[str, str] | None = None
+) -> None:
     """Ensure the SAPI5 TTS engine, hook DLLs, and agents are deployed and registered in the prefix.
+
+    ``prefix_env`` is the Wine/Proton-relevant environment captured from the
+    focused process (see ``wine_env.inspect_wine_process``). When given, the
+    regsvr32 commands run with that environment so Proton's wine — and its
+    WINEDLLPATH/WINESERVER — target the prefix instead of the system wine
+    (which cannot speak to a Proton wineserver).
 
     WoW64 layout matters: Wine shares the registry between 32-bit and 64-bit
     views (server-side Software\\Classes is a Wow64 *shared* key), while the
@@ -142,7 +150,7 @@ def _deploy_controller_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
                     pass
 
     if sapi_updated:
-        env = os.environ.copy()
+        env = dict(prefix_env) if prefix_env is not None else os.environ.copy()
         env["WINEPREFIX"] = wine_prefix
         reg_cmds = [
             # Full Windows paths: wine's regsvr32 resolves bare names against
@@ -179,8 +187,14 @@ def _is_uia_proxy(path: str) -> bool:
         return False
 
 
-def _deploy_uia_proxy_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
+def _deploy_uia_proxy_dlls(
+    wine_prefix: str, wine_bin: str = "wine", prefix_env: dict[str, str] | None = None
+) -> None:
     """Install the UIA notification backend (uiautomationcore proxy) into the prefix.
+
+    ``prefix_env`` is the Wine/Proton-relevant environment captured from the
+    focused process; the DllOverride ``reg add`` then runs with Proton's wine
+    and WINEDLLPATH/WINESERVER so it targets the right prefix.
 
     Port of the BlindGameTalk install layout: Wine's own uiautomationcore.dll
     is kept beside the proxy as wine_bridge_realuia.dll (the proxy forwards
@@ -221,7 +235,7 @@ def _deploy_uia_proxy_dlls(wine_prefix: str, wine_bin: str = "wine") -> None:
         except OSError:
             pass
     if staged:
-        env = os.environ.copy()
+        env = dict(prefix_env) if prefix_env is not None else os.environ.copy()
         env["WINEPREFIX"] = wine_prefix
         try:
             subprocess.Popen(
@@ -289,7 +303,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.4.2"
+    VERSION = "0.6.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -298,6 +312,10 @@ class WineBridge(Extension):
     def __init__(self) -> None:
         self._clients: dict[str, WineBridgeClient] = {}
         self._procs: dict[str, subprocess.Popen] = {}
+        # Last inspected WineProcessInfo per prefix, so the status report can
+        # say which launcher (Proton/CrossOver/Bottles/Heroic/Lutris/Wine)
+        # owns the active prefix without re-reading /proc.
+        self._active_infos: dict[str, WineProcessInfo] = {}
         self._active_prefix: str | None = None
         self._active_linux_pid: int = 0
         self._last_wid: str | None = None
@@ -397,6 +415,14 @@ class WineBridge(Extension):
         ]
         if self._active_prefix:
             parts.append(f"active prefix {self._active_prefix}")
+        # Surface which launcher owns the active prefix (Proton/CrossOver/
+        # Bottles/Heroic/Lutris/Wine) so the user knows what is bridged.
+        active_info = next(
+            (i for i in self._active_infos.values() if i.wine_prefix == self._active_prefix),
+            None,
+        ) if self._active_prefix else None
+        if active_info is not None and active_info.launcher and active_info.launcher != "Wine":
+            parts.append(f"launcher {active_info.launcher}")
         if os.environ.get("DISPLAY") and shutil.which("xprop"):
             parts.append("X11 window detection available")
         else:
@@ -519,6 +545,7 @@ class WineBridge(Extension):
                 except OSError:
                     pass
         self._procs.clear()
+        self._active_infos.clear()
         self._active_prefix = None
         self._active_linux_pid = 0
         self._last_focus_node = None
@@ -604,6 +631,7 @@ class WineBridge(Extension):
                 wayland_display=None,
                 wine_bin=shutil.which("wine") or "/usr/bin/wine",
                 sock_path=path,
+                env=dict(os.environ),
             )
             client = self._ensure_client(info, launch=False)
             if client is not None:
@@ -661,6 +689,7 @@ class WineBridge(Extension):
                         wayland_display=os.environ.get("WAYLAND_DISPLAY"),
                         wine_bin=shutil.which("wine") or "/usr/bin/wine",
                         sock_path=sock_for_prefix(prefix),
+                        env=dict(os.environ),
                     )
                 if info is not None:
                     self._activate_wine_prefix(info)
@@ -671,6 +700,9 @@ class WineBridge(Extension):
     def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
         self._active_prefix = info.wine_prefix
         self._active_linux_pid = info.pid
+        self._active_infos[info.wine_prefix] = info
+        if info.launcher and info.launcher != "Wine":
+            log.info("WineBridge: activating prefix %s via %s", info.wine_prefix, info.launcher)
         # A focused Wine window proves its prefix is already up, so launching
         # the agent here joins the prefix — it never brings one up. This is
         # the linda add-on's start mechanism: launch on focus, automatically.
@@ -731,8 +763,8 @@ class WineBridge(Extension):
     def _ensure_client(self, info: WineProcessInfo, launch: bool = True) -> WineBridgeClient | None:
         """Return a connected client for this prefix, launching the agent when allowed."""
         if launch:
-            _deploy_controller_dlls(info.wine_prefix, info.wine_bin)
-            _deploy_uia_proxy_dlls(info.wine_prefix, info.wine_bin)
+            _deploy_controller_dlls(info.wine_prefix, info.wine_bin, info.env)
+            _deploy_uia_proxy_dlls(info.wine_prefix, info.wine_bin, info.env)
         existing = self._clients.get(info.wine_prefix)
         if existing is not None and existing.connected:
             resp = existing.ping_info()
@@ -799,7 +831,11 @@ class WineBridge(Extension):
 
         proc = self._procs.get(info.wine_prefix)
         if proc is None or proc.poll() is not None:
-            env = os.environ.copy()
+            # Forward the Wine/Proton-relevant environment captured from the
+            # focused process (WINEDLLPATH, WINESERVER, STEAM_COMPAT_*, ...)
+            # so the supervisor spawns Proton's wine with Proton's own search
+            # paths and server — the system wine cannot target a Proton prefix.
+            env = dict(info.env) if info.env else os.environ.copy()
             env["WINEPREFIX"] = info.wine_prefix
             if info.display:
                 env["DISPLAY"] = info.display

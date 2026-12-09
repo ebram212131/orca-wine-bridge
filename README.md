@@ -180,6 +180,8 @@ Functional differences to be aware of:
 
 ```sh
 python3 tests/test_extension_unit.py      # runs anywhere; uses the Orca/gi stubs in tests/stubs/
+python3 tests/test_proton_env.py          # runs anywhere; Proton env forwarding + prefix/wine-bin detection
+python3 tests/test_launcher_env.py        # runs anywhere; CrossOver, parent-walk, launcher detection
 python3 tests/test_sock_routing.py        # runs anywhere; dual-agent routing of the supervisor
 python3 tests/test_bridge_e2e.py          # requires wine + xvfb-run
 python3 tests/test_expanded_controls.py   # requires wine + xvfb-run
@@ -188,6 +190,88 @@ python3 tests/test_builtin_apps_rig.py    # requires wine + xvfb-run
 ```
 
 `tests/stubs/` contains minimal `orca`/`gi` stubs implementing just the documented Orca 51 extension API surface, so the extension logic can be exercised without a desktop session. The remaining rig tests in the upstream repository (`test_notepad_rig.py`, `test_controller_rig.py`, `test_complex_ui_rig.py`, `test_multiapp_rig.py`) launch a full Linda installation and were not ported.
+
+## Universal launcher support (Steam / Epic / Heroic / Lutris / Bottles / CrossOver)
+
+Every common Wine fork carries, in the focused window's process environment,
+the variables that make *its* wine binary find its prefix, loader, server,
+DLL search path, and runtime libraries — all *inside the launcher's own
+install*, not on the system. The bridge captures that Wine-relevant subset
+from `/proc/<pid>/environ` (and, when the focused process stripped it, from
+its parent-process tree) and forwards it to the supervisor and the deploy
+(`regsvr32` / `reg`) commands, so the agent runs inside **exactly the same
+Wine as the game**. One mechanism covers them all:
+
+- **Steam / Proton** — `WINEPREFIX`, `WINELOADER`, `WINESERVER`,
+  `WINEDLLPATH`, `STEAM_COMPAT_*`.
+- **Epic Games** — run through Heroic, Legendary, or a manual Wine prefix;
+  whichever sets the Wine variables is picked up.
+- **Heroic Games Launcher** — its Wine/Proton runners set the Wine
+  variables; `HEROIC_*` tunables are forwarded.
+- **Lutris** — its Wine-GE / lutris-fshack runners set the Wine variables;
+  `LUTRIS_*` is forwarded.
+- **Bottles** — bottle dirs are real Wine prefixes; `BOTTLE`/`BOTTLE_*` are
+  forwarded.
+- **CrossOver** — bottles live under `~/.cxoffice/<bottle>/` (or
+  `<CX_ROOT>/<bottle>/`) and the wine binary under `/opt/cxoffice/bin/wine`
+  or `<CX_ROOT>/bin/wine`; `CX_BOTTLE`/`CX_ROOT`/`CX_*` are detected, the
+  prefix is derived from `CX_BOTTLE` when `WINEPREFIX` is absent, and the
+  CrossOver wine binary is found via the well-known locations.
+
+This is what makes foreign prefixes work at all: running the *system* `wine`
+against a Proton / CrossOver / Lutris prefix — or running that launcher's
+wine without its `WINEDLLPATH` / `WINESERVER` — leaves the agent unable to
+find its own parts or talk to the running wineserver, so it never comes up.
+The bridge therefore:
+
+- resolves `WINELOADER` against the process's own `PATH` when it is a bare
+  name (instead of falling back to the system `wine`, which silently
+  version-mismatches a foreign prefix), and tries the well-known CrossOver
+  wine locations when a CrossOver bottle is detected;
+- derives `WINEPREFIX` from `STEAM_COMPAT_DATA_PATH/pfx` (Proton) or
+  `~/.cxoffice/<CX_BOTTLE>/` (CrossOver) when the launcher leaves it
+  implicit;
+- recognises `STEAM_COMPAT_*`, `CX_*`, and `BOTTLE` as Wine-process
+  signals, so a foreign window is detected even when `WINEPREFIX` is not
+  directly visible;
+- walks the parent-process tree when the focused process itself has lost
+  the Wine variables (some launcher helpers and Steam Runtime wrappers
+  strip them), recovering the setup from the first ancestor that carries it.
+
+Press **Orca+Shift+B** for a status report: when a foreign prefix is active
+it announces the detected launcher (Proton (Steam), CrossOver, Bottles,
+Heroic, Lutris, Flatpak Wine, or Wine).
+
+Nothing is run against the prefix until one of its windows is focused — the
+Linda-style start mechanism is unchanged, so bringing any prefix up is
+always the launcher's doing, never the bridge's.
+
+### Launcher troubleshooting
+
+- **The bridge says nothing for a game.** Make sure the *game* window has
+  focus (not the launcher's own window) and that `xprop` is installed — the
+  watcher keys off `_NET_ACTIVE_WINDOW`. Press **Orca+Shift+B** for a status
+  report: it tells you whether detection is available, whether the focused
+  window is seen as Wine, and which launcher owns the active prefix.
+- **`~/.local/share/orca/extensions/wine_bridge` was updated but nothing
+  changed.** Orca 51 requires explicit re-approval after any extension file
+  change: `orca --approve-extension wine_bridge`, then restart Orca.
+- **A prefix was recreated (Steam verify integrity / Proton change / bottle
+  recreate).** The bridge re-deploys its DLLs the next time a window in that
+  prefix gets focus; no manual step is needed.
+- **Steam Runtime container (pressure-vessel).** The compatdata and Proton
+  install paths are bind-mounted at the same host path inside the container,
+  so host-side access works. If a container-only path is ever used, point
+  `STEAM_COMPAT_DATA_PATH` (or the default prefix setting) at the host path.
+- **Flatpak launchers.** A flatpak'd launcher (Bottles, Heroic, Lutris,
+  Steam) runs its wine under `/app/...`, which is not visible from the host.
+  Install the launcher natively (`.deb` / AppImage / tarball) so the wine
+  binary it sets in `WINELOADER` is a real host path the supervisor can
+  exec; the prefix itself is always host-accessible. The `Flatpak Wine`
+  label in the status report flags when a flatpak env was detected.
+- **CrossOver.** Make sure `cxoffice` is installed so `/opt/cxoffice/bin/wine`
+  exists (or set `CX_ROOT` for a relocated install). CrossOver bottles are
+  detected from `CX_BOTTLE`; no manual prefix configuration is needed.
 
 ## Limitations
 

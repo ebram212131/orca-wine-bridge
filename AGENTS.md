@@ -75,6 +75,33 @@ behaviour, match that reference.
    the whole bridge — launching agents is never bound to a keypress. Do
    not reintroduce any startup
    preflight or anything else that runs Wine before a Wine window exists.
+8. **Launcher env is forwarded, never reconstructed.** The Wine/launcher-
+   relevant subset of the focused process's environment (WINEPREFIX,
+   WINELOADER, WINESERVER, WINEDLLPATH, STEAM_COMPAT_*, CX_*, BOTTLE*,
+   HEROIC_*, LUTRIS_*, FLATPAK_*, LD_LIBRARY_PATH, PATH, display, locale,
+   plus any WINE_*/STEAM_*/PROTON_*/CX_*/BOTTLE_*/HEROIC_*/LUTRIS_*/
+   FLATPAK_*/DXVK_*/VKD3D_*/GST_*/LC_* prefixed var) is captured in
+   `wine_env.inspect_wine_process` and forwarded to the supervisor and the
+   deploy commands. This single mechanism covers Steam/Proton, Epic (via
+   Heroic/Legendary), Heroic, Lutris, Bottles, and CrossOver: the system
+   wine cannot target any of their prefixes, and each launcher's wine needs
+   its own WINEDLLPATH/WINESERVER. `LD_PRELOAD` is deliberately NOT forwarded
+   (Steam-overlay/anti-cheat glue must not attach to the native supervisor).
+   Do not replace this with a hand-built env or a fallback to the system wine —
+   both silently break every foreign launcher. `WINELOADER` is resolved
+   against the process's own PATH when bare; WINEPREFIX is derived from
+   STEAM_COMPAT_DATA_PATH/pfx (Proton) or ~/.cxoffice/<CX_BOTTLE>/ (CrossOver)
+   when absent; CrossOver's wine binary is found via <CX_ROOT>/bin/wine and
+   the /opt/cxoffice/bin/wine well-known locations; and the parent-process
+   tree is walked when the focused process itself lost the Wine variables —
+   keep all of these behaviours.
+9. **Flatpak launchers are a known limitation, not a silent failure.** A
+   flatpak'd launcher runs its wine under `/app/...`, invisible from the
+   host, so the supervisor cannot exec `WINELOADER`. The prefix path is
+   still host-accessible (flatpak HOME maps to ~/.var/app/<id>/ on the host).
+   Document this honestly (the status report surfaces `Flatpak Wine`) and
+   tell users to install the launcher natively; do not invent a host→flatpak
+   path translation for the wine binary.
 
 ## Build / test / package
 
@@ -123,6 +150,11 @@ behaviour, match that reference.
 
 - `python3 tests/test_extension_unit.py` must pass before every commit; it
   covers deploy layout (including stale-name removal) and presentation.
+  `python3 tests/test_proton_env.py` and `python3 tests/test_launcher_env.py`
+  must pass too; they lock in the launcher env-forwarding, WINELOADER
+  resolution, STEAM_COMPAT_DATA_PATH prefix derivation, CrossOver
+  (CX_BOTTLE/CX_ROOT) detection, the parent-process env walk, and launcher
+  identification.
 - `tests/test_bridge_e2e.py` runs under `wine` + `xvfb-run` when available;
   skipping it on CI-less sandboxes is acceptable, but never skip the unit
   tests.
