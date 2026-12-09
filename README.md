@@ -2,7 +2,7 @@
 
 **Wine/Proton accessibility bridge for the [Orca screen reader](https://orca.gnome.org), built as an Orca 51 user extension.**
 
-This is a port of the [`linda-wine-bridge`](https://github.com/ashu-choudhury/linda-wine-bridge) NVDA add-on (written for the Linda screen reader) to the **Orca 51 user-extension API** (`docs/user-extensions.md` in the Orca source tree). Whenever you focus a Wine or Proton window on Linux, the extension automatically starts a lightweight accessibility bridge inside that prefix and translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech calls into native Orca speech and braille.
+This is a port of the [`linda-wine-bridge`](https://github.com/ashu-choudhury/linda-wine-bridge) NVDA add-on (written for the Linda screen reader) to the **Orca 51 user-extension API** (`docs/user-extensions.md` in the Orca source tree). Once you activate it (Orca+Shift+W), focusing a Wine or Proton window on Linux starts a lightweight accessibility bridge inside that prefix and translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech calls into native Orca speech and braille. Nothing starts inside Wine automatically when Orca launches — the bridge waits for you.
 
 > **Linux only.** Do not install this on Windows, and do not install the original Linda add-on and this extension side by side expecting both to work at once — they are alternative front-ends for the same bridge protocol (this port uses `orca-wine-*.sock` instead of `linda-wine-*.sock`).
 
@@ -38,7 +38,9 @@ Same as the original add-on:
    orca --approve-extension wine_bridge
    ```
    Alternatively, open Orca Preferences → **User Extensions** and approve `wine_bridge` there (this is the recommended way, and it also lets you enable/disable it later).
-4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."**
+4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge ready. Press Orca Shift W to activate."** — by default the bridge does **not** start anything inside Wine when Orca launches; it stays idle until you activate it, and once active it will deploy the agent into the prefix of the focused Wine window.
+
+   If you prefer the old behaviour (bridge up as soon as Orca starts), enable **"Start the bridge automatically when Orca launches"** in the extension settings, or run `dconf write /org/gnome/orca/default/extensions/wine-bridge/settings "{'autostart': <true>}"`.
 
 ### From source
 
@@ -125,7 +127,7 @@ All commands appear in Orca Preferences → Keybindings under the **Wine Bridge*
 
 | Command | Default key | Action |
 | --- | --- | --- |
-| `toggle_wine_bridge` | Orca+Shift+W | Enables/disables the bridge (the choice is remembered in Orca's active profile). |
+| `toggle_wine_bridge` | Orca+Shift+W | Activates/deactivates the bridge (the choice is remembered in Orca's active profile). This is the intended way to start the bridge after Orca launch. |
 | `report_wine_bridge_status` | Orca+Shift+B | Announces bridge state, agent connections, agent version, active prefix, and whether the focused window is Wine. |
 | `refresh_wine_focus` | Orca+Shift+F | Re-reads the focused control from the agent and announces it again. |
 
@@ -142,7 +144,8 @@ dconf write /org/gnome/orca/default/extensions/wine-bridge/settings \
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Start detection automatically when Orca starts. |
+| `enabled` | `true` | Master switch for the bridge (toggle with Orca+Shift+W). |
+| `autostart` | `false` | Start the bridge automatically when Orca launches. Off by default: at Orca startup nothing is started inside any Wine prefix; you activate it with Orca+Shift+W. |
 | `x11-watcher` | `true` | Use the `xprop -root -spy` active-window watcher. |
 | `speech-events` | `true` | Speak Wine application events. |
 | `braille-events` | `true` | Display Wine application events on the braille display. |

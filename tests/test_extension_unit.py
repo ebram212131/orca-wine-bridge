@@ -41,6 +41,10 @@ def _execute_log(ext: WineBridge) -> list[tuple[str, str]]:
     return [args for kind, args in ext.controller.log if kind == "execute"]
 
 
+def _present_log(ext: WineBridge) -> list[str]:
+    return [args[0] for kind, args in ext.controller.log if kind == "present"]
+
+
 class PresentationTests(unittest.TestCase):
     def test_role_from_msaa_id(self):
         self.assertEqual(resolve_role({"role": 0x2B}), "push button")
@@ -209,6 +213,7 @@ class ExtensionTests(unittest.TestCase):
             [
                 "",
                 "enabled",
+                "autostart",
                 "x11-watcher",
                 "speech-events",
                 "braille-events",
@@ -344,6 +349,37 @@ class ExtensionTests(unittest.TestCase):
         self.ext._stop_bridging()
         self.assertFalse(self.ext._bridging_active)
         self.ext._stop_bridging()
+
+    def test_no_autostart_by_default(self):
+        """Orca launch must NOT start the bridge inside any Wine prefix."""
+        self.ext.on_ready()
+        self.assertFalse(self.ext._bridging_active)
+        self.assertIsNone(self.ext._watcher_thread)
+        self.assertEqual(self.ext._procs, {})
+        self.assertEqual(self.ext._clients, {})
+        self.assertIn("ready", _present_log(self.ext)[-1])
+
+    def test_autostart_opt_in(self):
+        self.ext.settings.set("autostart", True)
+        self.ext.on_ready()
+        self.assertTrue(self.ext._bridging_active)
+        self.assertIsNotNone(self.ext._watcher_thread)
+        self.assertIn("active", _present_log(self.ext)[-1])
+        self.ext.on_shutdown()
+
+    def test_disabled_extension_stays_silent_on_ready(self):
+        self.ext.settings.set("enabled", False)
+        self.ext.on_ready()
+        self.assertFalse(self.ext._bridging_active)
+        self.assertEqual(_present_log(self.ext), [])
+
+    def test_on_enabled_respects_autostart(self):
+        self.ext.on_enabled()
+        self.assertFalse(self.ext._bridging_active)
+        self.ext.settings.set("autostart", True)
+        self.ext.on_enabled()
+        self.assertTrue(self.ext._bridging_active)
+        self.ext.on_shutdown()
 
 
 class DeployLayoutTests(unittest.TestCase):

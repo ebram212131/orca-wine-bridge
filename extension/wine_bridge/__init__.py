@@ -4,10 +4,14 @@ Port of the ``wineBridge`` NVDA global plugin from the ``linda-wine-bridge``
 project (https://github.com/ashu-choudhury/linda-wine-bridge) to the Orca 51
 user-extension API.
 
-Whenever a Wine or Proton window becomes active on Linux, the extension
-deploys a lightweight accessibility agent inside that Wine prefix and
-translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech
-calls into native Orca speech and braille.
+While the bridge is active, whenever a Wine or Proton window becomes active on
+Linux, the extension deploys a lightweight accessibility agent inside that
+Wine prefix and translates Win32, MSAA, UI Automation, NVDA Controller, and
+SAPI 5 speech calls into native Orca speech and braille.
+
+The bridge never starts automatically when Orca launches: the user activates
+it on demand with ``Orca+Shift+W`` (or re-enables the ``autostart``
+preference to restore the old behaviour).
 
 Everything this extension uses is part of the documented Orca 51
 user-extension API (``docs/user-extensions.md``): the ``Extension`` base
@@ -310,13 +314,28 @@ class WineBridge(Extension):
     # ------------------------------------------------------------------
 
     def on_ready(self) -> None:
-        """Start the watcher once Orca is ready for normal operation."""
-        if self.settings.get("enabled", default=True):
+        """Orca finished launching.
+
+        The bridge does NOT start here by default (``autostart`` off): no
+        watcher runs and no agent is launched inside any Wine prefix until
+        the user asks for it with Orca+Shift+W.
+        """
+        if not self.settings.get("enabled", default=True):
+            return
+        if self.settings.get("autostart", default=False):
             self._start_bridging()
             self.controller.present_message_internal("Wine accessibility bridge active.")
+        else:
+            log.info("WineBridge: autostart disabled; staying idle until Orca+Shift+W")
+            self.controller.present_message_internal(
+                "Wine accessibility bridge ready. Press Orca Shift W to activate."
+            )
 
     def on_enabled(self) -> None:
-        if self.settings.get("enabled", default=True):
+        if (
+            self.settings.get("enabled", default=True)
+            and self.settings.get("autostart", default=False)
+        ):
             self._start_bridging()
 
     def on_disabled(self) -> None:
@@ -414,8 +433,13 @@ class WineBridge(Extension):
             ),
             ExtensionPreference.boolean(
                 "enabled",
-                "Automatically detect Wine and Proton windows when Orca starts",
+                "Enable the Wine and Proton bridge",
                 True,
+            ),
+            ExtensionPreference.boolean(
+                "autostart",
+                "Start the bridge automatically when Orca launches (otherwise Orca+Shift+W)",
+                False,
             ),
             ExtensionPreference.boolean(
                 "x11-watcher",
