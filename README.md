@@ -2,7 +2,7 @@
 
 **Wine/Proton accessibility bridge for the [Orca screen reader](https://orca.gnome.org), built as an Orca 51 user extension.**
 
-This is a port of the [`linda-wine-bridge`](https://github.com/ashu-choudhury/linda-wine-bridge) NVDA add-on (written for the Linda screen reader) to the **Orca 51 user-extension API** (`docs/user-extensions.md` in the Orca source tree). The bridge starts together with Orca and WAITS: it never launches anything inside Wine on its own. When a Wine or Proton window is focused, pressing Orca+Shift+W starts the lightweight accessibility bridge inside that prefix, which translates Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech calls into native Orca speech and braille.
+This is a port of the [`linda-wine-bridge`](https://github.com/ashu-choudhury/linda-wine-bridge) NVDA add-on (written for the Linda screen reader) to the **Orca 51 user-extension API** (`docs/user-extensions.md` in the Orca source tree). The bridge starts together with Orca but **never starts Wine itself**: no preflight, nothing is run inside `~/.wine` (or any other prefix) while Orca is coming up. It copies the start mechanism of the original Linda add-on one to one: the watcher tracks the focused window, and the moment a Wine or Proton window gets focus — so its prefix is already up — the lightweight accessibility bridge starts inside that prefix automatically, translating Win32, MSAA, UI Automation, NVDA Controller, and SAPI 5 speech calls into native Orca speech and braille.
 
 > **Linux only.** Do not install this on Windows, and do not install the original Linda add-on and this extension side by side expecting both to work at once — they are alternative front-ends for the same bridge protocol (this port uses `orca-wine-*.sock` instead of `linda-wine-*.sock`).
 
@@ -38,9 +38,9 @@ Same as the original add-on:
    orca --approve-extension wine_bridge
    ```
    Alternatively, open Orca Preferences → **User Extensions** and approve `wine_bridge` there (this is the recommended way, and it also lets you enable/disable it later).
-4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."** The bridge is running and watching, but it WAITS: nothing is started inside `~/.wine` (or any other prefix) until you ask. When a Wine window is focused and no agent is running yet, Orca says *"Wine window focused. Press Orca Shift W to start the bridge in this prefix."* — press it and the agent starts inside that prefix on demand. Pressing Orca+Shift+W again while the agent is connected stops the bridge.
+4. Restart Orca. When Orca is ready you will hear **"Wine accessibility bridge active."** The bridge is running and watching, but it never starts Wine itself: starting Orca does not bring `~/.wine` (or any prefix) up. The moment a Wine window gets focus — its prefix is already up then — the agent starts inside that prefix automatically and Orca begins announcing the application's controls. Pressing Orca+Shift+W while the agent is connected stops the bridge.
 
-   If you prefer the old behaviour (agents launch automatically whenever a Wine window gets focus), enable **"Automatically launch agents inside Wine prefixes on focus"** in the extension settings, or run `dconf write /org/gnome/orca/default/extensions/wine-bridge/settings "{'auto-launch': <true>}"`.
+   If you prefer on-demand control instead (agents start only when you press Orca+Shift+W), turn off **"Automatically start the bridge inside Wine prefixes that are running"** in the extension settings, or run `dconf write /org/gnome/orca/default/extensions/wine-bridge/settings "{'auto-launch': <false>}"`.
 
 ### From source
 
@@ -106,7 +106,7 @@ Wine (and Proton) prefixes run programs of two bitnesses at once: a 64-bit proce
 
 Ownership is decided per window with `IsWow64Process` on the owning process: WinEvent-hook events, `getFocus`, and every window-addressed command are answered only by the agent that owns the window's bitness; the other stays silent so no garbled reading ever reaches Orca. Each agent keeps its own message-window class, shared-memory ring pair, and single-instance mutex (the in-process helpers — hook DLL, UIA proxy, SAPI engine — prefer their own bitness's pair and fall back to the other agent's when only it runs; the ring layouts are pointer-free and identical in both bitnesses, so this cross-over is safe).
 
-Both agents carry the BlindGameTalk stand-in behaviour (the hidden "NVDA" window and the screen-reader flag), so whichever survives keeps the probes satisfied. On the Linux side, `wine-a11y-sock` fans every request out to both agents and relays the first response per request id — a held `null`-node answer gives the owning agent's real node a short grace window to overtake it — while events from both stream through to Orca. The extension also preflight-launches the agents for the default prefix as Orca starts, so programs that probe for a screen reader at their own startup (Prism among them) find the stand-in already up — the same head start the BlindGameTalk reference gets from launching its stand-in with the prefix.
+Both agents carry the BlindGameTalk stand-in behaviour (the hidden "NVDA" window and the screen-reader flag), so whichever survives keeps the probes satisfied. On the Linux side, `wine-a11y-sock` fans every request out to both agents and relays the first response per request id — a held `null`-node answer gives the owning agent's real node a short grace window to overtake it — while events from both stream through to Orca. Starting Orca never starts Wine: like the Linda add-on, the agents come up only once a prefix is provably up — the moment one of its windows gets focus — so bringing `~/.wine` up is always the user's own doing, and the agent joins the prefix as soon as it exists.
 
 ## SAPI 5 on WoW64
 
@@ -145,7 +145,7 @@ dconf write /org/gnome/orca/default/extensions/wine-bridge/settings \
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch for the bridge (toggle with Orca+Shift+W). |
-| `auto-launch` | `false` | Off by default: the bridge starts with Orca but WAITS — agents are launched only on demand with Orca+Shift+W. Turn on to restore launching agents automatically whenever a Wine window gets focus. |
+| `auto-launch` | `true` | On by default: the moment a Wine/Proton window gets focus (its prefix is already up), the agents start inside it automatically — the Linda add-on's start mechanism. Set false to require Orca+Shift+W on demand. Either way the bridge never starts Wine itself. |
 | `x11-watcher` | `true` | Use the `xprop -root -spy` active-window watcher. |
 | `speech-events` | `true` | Speak Wine application events. |
 | `braille-events` | `true` | Display Wine application events on the braille display. |

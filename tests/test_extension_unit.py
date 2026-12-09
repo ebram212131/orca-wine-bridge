@@ -361,10 +361,36 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("active", _present_log(self.ext)[-1])
         self.ext.on_shutdown()
 
-    def test_wine_focus_does_not_launch_agent_by_default(self):
+    def test_watcher_start_never_touches_wine(self):
+        """Linda-style start: starting Orca must never bring a prefix up.
+
+        The old default-prefix preflight ran wine against ~/.wine as Orca
+        came up and thereby booted the prefix. The watcher now only tracks
+        the focused window (patched to "none" here) and launches nothing
+        on its own.
+        """
+        import wine_bridge
+
+        orig_probe = wine_bridge._get_x11_active_window_info
+        wine_bridge._get_x11_active_window_info = lambda: (None, 0, "")
+        try:
+            self.ext._stop_event.set()  # the loop exits right after the initial pass
+            launched = []
+            self.ext._ensure_client = (
+                lambda info, launch=True: launched.append((info.wine_prefix, launch)) or None
+            )
+            self.ext._watch_foreground_loop()
+        finally:
+            wine_bridge._get_x11_active_window_info = orig_probe
+        self.assertEqual(launched, [])
+        self.assertEqual(self.ext._procs, {})
+        self.assertEqual(self.ext._clients, {})
+
+    def test_wine_focus_opt_out_waits_for_orca_shift_w(self):
         """With auto-launch off the bridge only WAITS on Wine focus."""
         captured = []
         self.ext._ensure_client = lambda info, launch=True: captured.append(launch) or None
+        self.ext.settings.set("auto-launch", False)
         info = WineProcessInfo(
             pid=0,
             wine_prefix="/tmp/fakeprefix",
@@ -381,10 +407,11 @@ class ExtensionTests(unittest.TestCase):
         self.ext._activate_wine_prefix(info)
         self.assertEqual(len(_present_log(self.ext)), 1)
 
-    def test_auto_launch_opt_in(self):
+    def test_auto_launch_is_on_by_default(self):
+        """Linda mechanism: a focused Wine window means its prefix is up, so
+        the agent starts inside it automatically — no setting needed."""
         captured = []
         self.ext._ensure_client = lambda info, launch=True: captured.append(launch) or None
-        self.ext.settings.set("auto-launch", True)
         info = WineProcessInfo(
             pid=0,
             wine_prefix="/tmp/fakeprefix",

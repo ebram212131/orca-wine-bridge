@@ -9,11 +9,13 @@ Linux, the extension deploys a lightweight accessibility agent inside that
 Wine prefix and translates Win32, MSAA, UI Automation, NVDA Controller, and
 SAPI 5 speech calls into native Orca speech and braille.
 
-The bridge starts together with Orca but WAITS: it never launches an agent
-inside a Wine prefix on its own. Nothing is written into ``~/.wine`` until
-the user asks for it with ``Orca+Shift+W`` while a Wine window is focused
-(or re-enables the ``auto-launch`` preference to restore the old automatic
-launching on focus).
+The bridge starts together with Orca but never starts Wine itself: no
+preflight, nothing is ever run against ``~/.wine`` (or any prefix) while
+Orca is coming up. It copies the start mechanism of the original linda
+NVDA add-on one to one: the watcher only tracks the focused window, and
+the moment a Wine/Proton window gets focus — so its prefix is already up
+— the agents start inside that prefix automatically. Turn off the
+``auto-launch`` preference to require ``Orca+Shift+W`` instead.
 
 Everything this extension uses is part of the documented Orca 51
 user-extension API (``docs/user-extensions.md``): the ``Extension`` base
@@ -287,7 +289,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.4.1"
+    VERSION = "0.4.2"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -319,9 +321,10 @@ class WineBridge(Extension):
     def on_ready(self) -> None:
         """Start the watcher once Orca is ready for normal operation.
 
-        The bridge runs and watches, but it only WAITS: with ``auto-launch``
-        off (the default) no agent is launched inside any Wine prefix until
-        the user presses Orca+Shift+W while a Wine window is focused.
+        The bridge runs and watches, but it never starts Wine itself: agents
+        come up only inside prefixes that are already running (a focused
+        Wine window proves the prefix is up). ``auto-launch`` off requires
+        Orca+Shift+W instead.
         """
         if self.settings.get("enabled", default=True):
             self._start_bridging()
@@ -398,7 +401,7 @@ class WineBridge(Extension):
         if not prefix:
             wid, _pid, _cls = _get_x11_active_window_info()
             if wid:
-                self._handle_active_wid(wid)  # tracks focus; launches nothing while auto-launch is off
+                self._handle_active_wid(wid)  # tracks focus; with auto-launch off it only attaches
             prefix = self._active_prefix
         if not prefix:
             return False
@@ -488,8 +491,8 @@ class WineBridge(Extension):
             ),
             ExtensionPreference.boolean(
                 "auto-launch",
-                "Automatically launch agents inside Wine prefixes on focus (otherwise Orca+Shift+W)",
-                False,
+                "Automatically start the bridge inside Wine prefixes that are running (otherwise Orca+Shift+W)",
+                True,
             ),
             ExtensionPreference.boolean(
                 "x11-watcher",
@@ -585,7 +588,11 @@ class WineBridge(Extension):
     # ------------------------------------------------------------------
 
     def _watch_foreground_loop(self) -> None:
-        self._preflight_default_prefix()
+        # Linda-style start mechanism: the watcher ONLY tracks the focused
+        # window. No preflight, nothing is run inside Wine while Orca is
+        # starting — starting Orca can no longer bring ~/.wine up on its
+        # own. Agents join a prefix the moment one of its windows gets
+        # focus, which is exactly when the prefix is provably already up.
         wid, _pid, _cls = _get_x11_active_window_info()
         if wid:
             self._handle_active_wid(wid)
@@ -600,43 +607,6 @@ class WineBridge(Extension):
             else:
                 self._poll_known_socks()
                 self._stop_event.wait(3.0)
-
-    def _preflight_default_prefix(self) -> None:
-        """Bring the agents up in the default prefix before any window is seen.
-
-        Programs (Prism among them) probe for the screen reader — the hidden
-        NVDA window, the RPC interface list, UiaClientsAreListening — right
-        at their own startup, and only raise events afterwards. Waiting for
-        the first Wine window to activate would answer those probes too late,
-        exactly the failure the BlindGameTalk reference fixes by starting its
-        stand-in with the prefix; preflighting the default prefix gives the
-        stand-in the same head start for the common setup.
-        """
-        if not self.settings.get("launch-agents", default=True):
-            return
-        if not shutil.which("wine"):
-            return
-        try:
-            prefix = os.path.expanduser(
-                str(self.settings.get("default-wine-prefix", default="~/.wine"))
-            )
-            if not os.path.isdir(prefix):
-                return
-            info = WineProcessInfo(
-                pid=0,
-                wine_prefix=prefix,
-                display=os.environ.get("DISPLAY"),
-                wayland_display=os.environ.get("WAYLAND_DISPLAY"),
-                wine_bin=shutil.which("wine") or "/usr/bin/wine",
-                sock_path=sock_for_prefix(prefix),
-            )
-            if info.wine_prefix in self._clients and self._clients[info.wine_prefix].connected:
-                return
-            client = self._ensure_client(info)
-            if client is not None:
-                log.info("WineBridge: preflighted default prefix %s", prefix)
-        except Exception:  # pylint: disable=broad-exception-caught
-            log.exception("WineBridge: default-prefix preflight failed")
 
     def _run_xprop_spy(self) -> None:
         try:
@@ -759,13 +729,15 @@ class WineBridge(Extension):
     def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
         self._active_prefix = info.wine_prefix
         self._active_linux_pid = info.pid
-        # auto-launch off (default): the bridge WAITS here — it only attaches
-        # to an agent that is already running and never starts one itself.
+        # A focused Wine window proves its prefix is already up, so launching
+        # the agent here joins the prefix — it never brings one up. This is
+        # the linda add-on's start mechanism: launch on focus, automatically
+        # (auto-launch, on by default; off requires Orca+Shift+W instead).
         client = self._ensure_client(
-            info, launch=self.settings.get("auto-launch", default=False)
+            info, launch=self.settings.get("auto-launch", default=True)
         )
         if client is None:
-            if self.settings.get("auto-launch", default=False):
+            if self.settings.get("auto-launch", default=True):
                 return
             if info.wine_prefix not in self._no_agent_announced:
                 self._no_agent_announced.add(info.wine_prefix)

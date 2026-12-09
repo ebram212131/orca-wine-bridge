@@ -66,6 +66,14 @@ behaviour, match that reference.
 6. **The widl stubs are committed.** The regular build must not depend on a
    host widl; only `./build.sh widl` regenerates them (after changing the
    IDL), for both bitnesses so the 32-bit stub stays in sync.
+7. **Starting Orca never starts Wine.** The one-time default-prefix
+   preflight ran `wine` against `~/.wine` while Orca was coming up, which
+   booted the prefix all by itself — that is gone on purpose. The start
+   mechanism mirrors the Linda add-on: the watcher tracks focus only, and
+   the agents join a prefix the moment one of its windows gets focus (its
+   prefix is provably up then; `auto-launch` on by default, with
+   Orca+Shift+W as the on-demand fallback). Do not reintroduce any startup
+   preflight or anything else that runs Wine before a Wine window exists.
 
 ## Build / test / package
 
