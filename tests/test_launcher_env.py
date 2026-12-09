@@ -307,5 +307,51 @@ class InspectLauncherTests(unittest.TestCase):
             shutil.rmtree(pfx, ignore_errors=True)
 
 
+class WaylandDetectionTests(unittest.TestCase):
+    """Pure-Wayland compositor CLIs (hyprctl / swaymsg) yield a focused PID."""
+
+    def test_hyprctl_returns_focused_pid(self):
+        import wine_bridge
+        fake_out = b'{"pid": 4242, "class": "game.exe", "title": "Game"}\n'
+        with mock.patch.object(wine_bridge, "shutil") as sh, \
+                mock.patch.object(wine_bridge, "subprocess") as sp:
+            sh.which = lambda name: "/usr/bin/hyprctl" if name == "hyprctl" else None
+            sp.check_output = lambda *a, **k: fake_out
+            pid, cls = wine_bridge._get_wayland_active_window_info()
+        self.assertEqual(pid, 4242)
+        self.assertEqual(cls, "game.exe")
+
+    def test_swaymsg_finds_focused_leaf(self):
+        import wine_bridge
+        # A trimmed sway get_tree: root -> workspace (focused=False) ->
+        # a focused leaf with a pid.
+        tree = (
+            b'{"id":1,"focused":false,"nodes":[{"id":2,"focused":false,'
+            b'"nodes":[{"id":3,"focused":true,"pid":7788,"app_id":"wineapp",'
+            b'"nodes":[],"floating_nodes":[]}]}]}'
+        )
+        with mock.patch.object(wine_bridge, "shutil") as sh, \
+                mock.patch.object(wine_bridge, "subprocess") as sp:
+            sh.which = lambda name: "/usr/bin/swaymsg" if name == "swaymsg" else None
+            sp.check_output = lambda *a, **k: tree
+            pid, cls = wine_bridge._get_wayland_active_window_info()
+        self.assertEqual(pid, 7788)
+        self.assertEqual(cls, "wineapp")
+
+    def test_no_compositor_cli_returns_zero(self):
+        import wine_bridge
+        with mock.patch.object(wine_bridge, "shutil") as sh:
+            sh.which = lambda name: None
+            pid, cls = wine_bridge._get_wayland_active_window_info()
+        self.assertEqual((pid, cls), (0, ""))
+
+    def test_sway_find_focused_descends_into_floating_nodes(self):
+        import wine_bridge
+        node = {"focused": False, "nodes": [], "floating_nodes": [
+            {"focused": True, "pid": 99, "app_id": "wine", "nodes": [], "floating_nodes": []},
+        ]}
+        self.assertEqual(wine_bridge._sway_find_focused(node)["pid"], 99)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

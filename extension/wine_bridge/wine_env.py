@@ -66,6 +66,9 @@ _ENV_FORWARD_PREFIXES = (
     # launcher built on top of Wine/Proton is covered as long as it sets the
     # standard Wine variables, which every one of them does.
     "EPIC", "LEGENDARY", "UMU", "GAMEMODE", "MANGOHUD", "GAMESCOPE",
+    # itch.io app (runs Windows games through its bundled Wine) and the older
+    # PlayOnLinux / GameHub front-ends, which also set WINEPREFIX.
+    "ITCH", "POL", "GAMEHUB",
 )
 _ENV_FORWARD_EXACT = frozenset({
     # Wine core

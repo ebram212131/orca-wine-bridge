@@ -295,6 +295,69 @@ def _is_x11_wine_window(pid: int, wm_class: str) -> bool:
     return '"wine"' in lower_cls or ".exe" in lower_cls
 
 
+def _get_wayland_active_window_info() -> tuple[int, str]:
+    """Return (pid, wm_class) of the active window on a wlroots/Hyprland session.
+
+    Wine on Wayland runs through XWayland by default, so ``xprop`` already
+    covers it; this is the fallback for pure-Wayland compositors that expose
+    a focused-window CLI. Hyprland (``hyprctl activewindow -j``) and
+    sway/wlroots (``swaymsg -t get_tree``) both return the focused window's
+    PID, which is all the bridge needs to read ``/proc/<pid>/environ`` and
+    recover the Wine prefix. Returns (0, "") when no compositor CLI is
+    available or no window is focused.
+    """
+    # Hyprland: hyprctl activewindow -j -> {"pid": N, "class": "...", ...}
+    hyprctl = shutil.which("hyprctl")
+    if hyprctl:
+        try:
+            out = subprocess.check_output(
+                [hyprctl, "activewindow", "-j"],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode("utf-8", "replace")
+            import json as _json
+            data = _json.loads(out) if out.strip() else {}
+            if isinstance(data, dict) and data.get("pid", 0) > 0:
+                return (int(data["pid"]), str(data.get("class", "")))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    # sway / wlroots: swaymsg -t get_tree -> nested JSON; find the focused leaf.
+    swaymsg = shutil.which("swaymsg")
+    if swaymsg:
+        try:
+            out = subprocess.check_output(
+                [swaymsg, "-t", "get_tree"],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode("utf-8", "replace")
+            import json as _json
+            tree = _json.loads(out) if out.strip() else {}
+            focused = _sway_find_focused(tree)
+            if focused and focused.get("pid", 0) > 0:
+                return (int(focused["pid"]), str(focused.get("app_id", "") or focused.get("wm_class", "")))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return (0, "")
+
+
+def _sway_find_focused(node: dict[str, Any]) -> dict[str, Any] | None:
+    """Depth-first search for the focused leaf in a sway/i3 get_tree JSON."""
+    if not isinstance(node, dict):
+        return None
+    if node.get("focused") and not node.get("nodes") and not node.get("floating_nodes"):
+        return node
+    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+        found = _sway_find_focused(child)
+        if found:
+            return found
+    return None
+
+
+def _is_wine_focus(pid: int, wm_class: str) -> bool:
+    """Wine-window test shared by the X11 and Wayland focus paths."""
+    return _is_x11_wine_window(pid, wm_class)
+
+
 class WineBridge(Extension):
     """Detects focused Wine windows, launches wine-a11y-bridge.exe, and relays events to Orca."""
 
@@ -303,7 +366,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.6.0"
+    VERSION = "0.7.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -571,8 +634,17 @@ class WineBridge(Extension):
                 and shutil.which("xprop")
                 and self.settings.get("x11-watcher", default=True)
             ):
+                # X11 / XWayland: event-driven via xprop -root -spy. Wine on
+                # Wayland runs through XWayland by default, so this covers the
+                # common case including GNOME/KDE Wayland sessions.
                 self._run_xprop_spy()
                 self._stop_event.wait(0.25)
+            elif shutil.which("hyprctl") or shutil.which("swaymsg"):
+                # Pure-Wayland wlroots/Hyprland without XWayland: poll the
+                # compositor's focused-window CLI (hyprctl / swaymsg) for the
+                # active window's PID, then read /proc/<pid>/environ as usual.
+                self._run_wayland_poll()
+                self._stop_event.wait(0.5)
             else:
                 self._poll_known_socks()
                 self._stop_event.wait(3.0)
@@ -601,6 +673,19 @@ class WineBridge(Extension):
                 except OSError:
                     pass
             self._spy_proc = None
+
+    def _run_wayland_poll(self) -> None:
+        """One polling pass on a wlroots/Hyprland compositor's focused window.
+
+        Unlike the X11 ``-spy`` stream this is a single synchronous probe; the
+        watcher loop calls it roughly twice a second. The PID it returns is
+        fed to the same focus handler the X11 path uses, so prefix detection
+        and agent launch are identical across both paths.
+        """
+        pid, wm_class = _get_wayland_active_window_info()
+        if pid <= 0:
+            return
+        self._handle_focus_candidate(pid, wm_class, source="wayland")
 
     def _poll_known_socks(self) -> None:
         """Fallback for sessions without xprop: attach to any running bridge socket."""
@@ -663,18 +748,41 @@ class WineBridge(Extension):
                     wm_class = line.split("=", 1)[1].strip()
         except (OSError, subprocess.SubprocessError):
             return
+        self._handle_focus_candidate(pid, wm_class, source="x11", wid=wid)
 
-        is_wine = _is_x11_wine_window(pid, wm_class)
-        if wid != self._last_wid or (is_wine and self._active_prefix is None):
+    def _handle_focus_candidate(
+        self, pid: int, wm_class: str, source: str = "x11", wid: str | None = None,
+    ) -> None:
+        """Core focus handler shared by the X11 (xprop) and Wayland (hyprctl/
+        swaymsg) detection paths.
+
+        ``source`` is only for logging; ``wid`` is the X11 window id when
+        available (the Wayland path has none, so it dedups on the PID/class
+        tuple instead). A focused Wine window proves its prefix is already
+        up, so launching the agent here joins the prefix rather than starting
+        one — the Linda-style start mechanism.
+        """
+        is_wine = _is_wine_focus(pid, wm_class)
+        # Dedup key: X11 dedups on the window id; Wayland (no id) dedups on
+        # (pid, wm_class). Either way, a Wine window with no active prefix
+        # yet is always re-evaluated so the agent comes up.
+        if source == "x11":
+            changed = wid != self._last_wid
+            dedup_key = wid
+        else:
+            dedup_key = f"wl:{pid}:{wm_class}"
+            changed = dedup_key != self._last_wid
+        if changed or (is_wine and self._active_prefix is None):
             log.info(
-                "WineBridge: X11 active window changed wid=%s->%s pid=%s cls=%r is_wine=%s",
+                "WineBridge: %s active window changed %s->%s pid=%s cls=%r is_wine=%s",
+                source,
                 self._last_wid,
-                wid,
+                dedup_key,
                 pid,
                 wm_class,
                 is_wine,
             )
-            self._last_wid = wid
+            self._last_wid = dedup_key
             if is_wine:
                 if pid > 0:
                     info = inspect_wine_process(pid)
