@@ -49,6 +49,12 @@ from .wine_env import _debug_log
 
 log = logging.getLogger(__name__)
 
+# Unconditional load banner: written the moment the module imports, so the
+# user can confirm the extension is even loaded (Orca silently drops an
+# extension that throws on import, with no other trace). The log path is
+# shown by Orca+Shift+B; it is always on.
+_debug_log("wine_bridge module imported")
+
 _AGENT_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge.exe")
 _AGENT32_EXE = os.path.join(os.path.dirname(__file__), "wine-a11y-bridge32.exe")
 # The 64-bit agent is additionally deployed under the process name real NVDA
@@ -293,7 +299,11 @@ def _is_x11_wine_window(pid: int, wm_class: str) -> bool:
     if pid > 0 and is_wine_process(pid, wm_class):
         return True
     lower_cls = wm_class.lower()
-    return '"wine"' in lower_cls or ".exe" in lower_cls
+    # Steam Proton windows sometimes carry a "steam_app_<id>" WM_CLASS or the
+    # game's exe name; without a readable PID these heuristics still catch them.
+    return ('"wine"' in lower_cls or ".exe" in lower_cls
+            or "steam_app" in lower_cls or "proton" in lower_cls
+            or "wine" in lower_cls)
 
 
 def _get_wayland_active_window_info() -> tuple[int, str]:
@@ -367,7 +377,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.7.1"
+    VERSION = "0.7.2"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -392,7 +402,21 @@ class WineBridge(Extension):
         self._spy_proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._bridging_active = False
-        super().__init__()
+        try:
+            super().__init__()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # If the real Orca Extension base class raises (API drift between
+            # the stubs this was developed against and the installed Orca),
+            # log it loudly instead of letting Orca silently drop us.
+            _debug_log(f"WineBridge __init__ ERROR: {exc!r}")
+            raise
+        _debug_log(
+            f"WineBridge __init__ OK version={self.VERSION} bridge_version={BRIDGE_VERSION} "
+            f"agent_exe={_AGENT_EXE} exists={os.path.exists(_AGENT_EXE)} "
+            f"sock_bin={_SOCK_BIN} exists={os.path.exists(_SOCK_BIN)} "
+            f"display={os.environ.get('DISPLAY')} xprop={bool(shutil.which('xprop'))} "
+            f"hyprctl={bool(shutil.which('hyprctl'))} swaymsg={bool(shutil.which('swaymsg'))}"
+        )
         log.info("WineBridge: extension initialized (agent=%s, version=%s)", _AGENT_EXE, BRIDGE_VERSION)
 
     # ------------------------------------------------------------------
@@ -406,9 +430,17 @@ class WineBridge(Extension):
         come up only inside prefixes that are already running (a focused
         Wine window proves the prefix is up).
         """
-        if self.settings.get("enabled", default=True):
-            self._start_bridging()
-            self.controller.present_message_internal("Wine accessibility bridge active.")
+        _debug_log("on_ready called")
+        try:
+            if self.settings.get("enabled", default=True):
+                self._start_bridging()
+                self.controller.present_message_internal("Wine accessibility bridge active.")
+                _debug_log("on_ready: bridging started")
+            else:
+                _debug_log("on_ready: bridge disabled in settings")
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            _debug_log(f"on_ready ERROR: {exc!r}")
+            log.exception("WineBridge on_ready failed")
 
     def on_enabled(self) -> None:
         if self.settings.get("enabled", default=True):
@@ -517,9 +549,9 @@ class WineBridge(Extension):
                     )
         elif wid:
             parts.append("focused window is " + ("Wine" if _is_x11_wine_window(pid, wm_class) else "not Wine"))
-        if os.environ.get("ORCA_WINE_BRIDGE_DEBUG"):
-            from .wine_env import _DEBUG_LOG_PATH
-            parts.append(f"debug log at {_DEBUG_LOG_PATH}")
+        from .wine_env import _DEBUG_LOG_PATH
+        if _DEBUG_LOG_PATH:
+            parts.append(f"log at {_DEBUG_LOG_PATH}")
         self.controller.present_message_internal(". ".join(parts) + ".")
         return True
 
@@ -799,6 +831,10 @@ class WineBridge(Extension):
         else:
             dedup_key = f"wl:{pid}:{wm_class}"
             changed = dedup_key != self._last_wid
+        _debug_log(
+            f"focus source={source} pid={pid} cls={wm_class!r} is_wine={is_wine} "
+            f"changed={changed} active_prefix={self._active_prefix}"
+        )
         if changed or (is_wine and self._active_prefix is None):
             log.info(
                 "WineBridge: %s active window changed %s->%s pid=%s cls=%r is_wine=%s",
@@ -833,17 +869,22 @@ class WineBridge(Extension):
                 self._last_focus_node = None
 
     def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
-        self._active_prefix = info.wine_prefix
-        self._active_linux_pid = info.pid
+        # NOTE: _active_prefix is set only AFTER a client connects, so a failed
+        # launch does not permanently mark the prefix "active" and block the
+        # dedup from retrying on the next focus event.
         self._active_infos[info.wine_prefix] = info
         if info.launcher and info.launcher != "Wine":
             log.info("WineBridge: activating prefix %s via %s", info.wine_prefix, info.launcher)
+        _debug_log(f"activate prefix={info.wine_prefix} wine_bin={info.wine_bin} launcher={info.launcher}")
         # A focused Wine window proves its prefix is already up, so launching
         # the agent here joins the prefix — it never brings one up. This is
         # the linda add-on's start mechanism: launch on focus, automatically.
         client = self._ensure_client(info, launch=True)
         if client is None:
+            _debug_log(f"activate FAILED no client for prefix={info.wine_prefix}")
             return
+        self._active_prefix = info.wine_prefix
+        self._active_linux_pid = info.pid
         focus_node = client.get_focus()
         if focus_node:
             log.info(

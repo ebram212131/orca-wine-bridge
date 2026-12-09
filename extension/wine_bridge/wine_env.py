@@ -301,13 +301,19 @@ _DEBUG_LOG_PATH: str | None = None
 
 
 def _debug_log(msg: str) -> None:
-    """Append a line to the debug log when ORCA_WINE_BRIDGE_DEBUG is set."""
-    if not os.environ.get("ORCA_WINE_BRIDGE_DEBUG"):
+    """Append a line to the bridge log.
+
+    Always on — the log is the only way to diagnose why the agent did not
+    come up on a real desktop, so it must exist even when the user did not
+    set any env var. Set ``ORCA_WINE_BRIDGE_DEBUG=0`` to suppress. The path
+    is ``~/.local/state/orca/wine-bridge.log`` (shown by Orca+Shift+B).
+    """
+    if os.environ.get("ORCA_WINE_BRIDGE_DEBUG") == "0":
         return
     global _DEBUG_LOG_PATH
     if _DEBUG_LOG_PATH is None:
         base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-        _DEBUG_LOG_PATH = os.path.join(base, "orca", "wine-bridge-debug.log")
+        _DEBUG_LOG_PATH = os.path.join(base, "orca", "wine-bridge.log")
     try:
         os.makedirs(os.path.dirname(_DEBUG_LOG_PATH), exist_ok=True)
         with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as fh:
@@ -490,15 +496,15 @@ def is_wine_process(pid: int, app_name: str = "") -> bool:
     if pid <= 0:
         return False
     lower_app = (app_name or "").lower()
-    if lower_app.endswith(".exe") or "wine" in lower_app or "proton" in lower_app:
+    if lower_app.endswith(".exe") or "wine" in lower_app or "proton" in lower_app or "umu" in lower_app:
         return True
     comm = _read_proc_comm(pid).lower()
-    if comm.endswith(".exe") or "wine" in comm:
+    if comm.endswith(".exe") or "wine" in comm or "umu" in comm:
         return True
     cmdline = _read_proc_cmdline(pid)
     if cmdline:
         first = os.path.basename(cmdline[0]).lower()
-        if first.endswith(".exe") or "wine" in first or "proton" in first:
+        if first.endswith(".exe") or "wine" in first or "proton" in first or "umu" in first:
             return True
     env = _read_proc_environ(pid)
     # CrossOver (CX_*) and Bottles mark a Wine process even without a direct
