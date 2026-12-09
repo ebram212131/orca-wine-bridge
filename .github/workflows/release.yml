@@ -38,32 +38,42 @@ jobs:
           set -euo pipefail
           EXT_DIR="extension/wine_bridge"
 
+          # Current artifact list (v0.4.1+): no nvdaControllerClient shims —
+          # the Controller RPC server lives inside the 64-bit agent, and
+          # nvda.exe is its process-name stand-in for NVDA detection.
           for bin in \
             "$EXT_DIR/wine-a11y-bridge.exe" \
+            "$EXT_DIR/wine-a11y-bridge32.exe" \
             "$EXT_DIR/wine-a11y-hook.dll" \
-            "$EXT_DIR/nvdaControllerClient64.dll" \
-            "$EXT_DIR/nvdaControllerClient32.dll" \
+            "$EXT_DIR/wine-a11y-hook32.dll" \
+            "$EXT_DIR/nvda.exe" \
             "$EXT_DIR/wine-sapi-tts64.dll" \
             "$EXT_DIR/wine-sapi-tts32.dll" \
+            "$EXT_DIR/wine-uia-proxy64.dll" \
+            "$EXT_DIR/wine-uia-proxy32.dll" \
             "$EXT_DIR/wine-a11y-sock" \
             "$EXT_DIR/bridge_version.py"
           do
             test -s "$bin" || { echo "Missing binary: $bin"; exit 1; }
           done
 
-          file "$EXT_DIR"/nvdaControllerClient32.dll | grep -q "PE32 executable"
+          file "$EXT_DIR"/wine-a11y-bridge32.exe | grep -q "PE32 executable"
+          file "$EXT_DIR"/wine-a11y-hook32.dll | grep -q "PE32 executable"
           file "$EXT_DIR"/wine-sapi-tts32.dll | grep -q "PE32 executable"
-          file "$EXT_DIR"/nvdaControllerClient64.dll | grep -q "PE32+ executable"
-          file "$EXT_DIR"/wine-sapi-tts64.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-uia-proxy32.dll | grep -q "PE32 executable"
           file "$EXT_DIR"/wine-a11y-bridge.exe | grep -q "PE32+ executable"
+          file "$EXT_DIR"/nvda.exe | grep -q "PE32+ executable"
           file "$EXT_DIR"/wine-a11y-hook.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-sapi-tts64.dll | grep -q "PE32+ executable"
+          file "$EXT_DIR"/wine-uia-proxy64.dll | grep -q "PE32+ executable"
           file "$EXT_DIR"/wine-a11y-sock | grep -q "ELF 64-bit"
 
           unzip -l orca-wine-bridge.zip
-          unzip -l orca-wine-bridge.zip | grep -q "nvdaControllerClient32.dll"
-          unzip -l orca-wine-bridge.zip | grep -q "nvdaControllerClient64.dll"
-          unzip -l orca-wine-bridge.zip | grep -q "wine-sapi-tts32.dll"
-          unzip -l orca-wine-bridge.zip | grep -q "wine-sapi-tts64.dll"
+          for name in wine-a11y-bridge.exe wine-a11y-bridge32.exe wine-a11y-hook.dll \
+                      wine-a11y-hook32.dll nvda.exe wine-sapi-tts32.dll wine-sapi-tts64.dll \
+                      wine-uia-proxy32.dll wine-uia-proxy64.dll wine-a11y-sock bridge_version.py; do
+            unzip -l orca-wine-bridge.zip | grep -q "$name"
+          done
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
