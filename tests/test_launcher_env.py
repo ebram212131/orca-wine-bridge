@@ -307,6 +307,99 @@ class InspectLauncherTests(unittest.TestCase):
             shutil.rmtree(pfx, ignore_errors=True)
 
 
+class PtraceFallbackTests(unittest.TestCase):
+    """When /proc/<pid>/environ is unreadable (ptrace_scope=1), the prefix and
+    loader are recovered from maps, cmdline, and the active Steam compatdata
+    scan instead of falling back to ~/.wine."""
+
+    def test_derive_prefix_from_maps_finds_drive_c(self):
+        import tempfile
+        import shutil
+        prefix = tempfile.mkdtemp(prefix="pfx-")
+        try:
+            sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+            os.makedirs(sys32, exist_ok=True)
+            maps = (
+                f"7f00 r-xp 0001 01:02 3 {prefix}/drive_c/windows/system32/kernel32.dll\n"
+                f"7f10 r-xp 0002 01:02 4 /usr/lib/libc.so.6\n"
+            )
+            self.assertEqual(wine_env._derive_prefix_from_maps(maps), prefix)
+        finally:
+            shutil.rmtree(prefix, ignore_errors=True)
+
+    def test_derive_prefix_from_maps_empty_returns_none(self):
+        self.assertIsNone(wine_env._derive_prefix_from_maps(""))
+        self.assertIsNone(wine_env._derive_prefix_from_maps("7f00 r-xp /usr/lib/libc.so.6\n"))
+
+    def test_wineloader_from_cmdline_picks_wine_argv0(self):
+        import tempfile
+        import shutil
+        d = tempfile.mkdtemp(prefix="wl-")
+        fake = os.path.join(d, "wine64-preloader")
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        try:
+            self.assertEqual(wine_env._wineloader_from_cmdline([fake, "game.exe"]), fake)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_wineloader_from_cmdline_ignores_non_wine(self):
+        self.assertIsNone(wine_env._wineloader_from_cmdline(["/usr/bin/firefox"]))
+        self.assertIsNone(wine_env._wineloader_from_cmdline([]))
+
+    def test_inspect_uses_fallback_when_environ_blocked(self):
+        """inspect_wine_process still returns a usable info when environ is
+        EACCES: it derives the loader from cmdline and writes WINEPREFIX/
+        WINELOADER into the launch env explicitly so the supervisor targets
+        the recovered prefix."""
+        import tempfile
+        import shutil
+        prefix = tempfile.mkdtemp(prefix="pfx-")
+        sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+        os.makedirs(sys32, exist_ok=True)
+        fake_wine = os.path.join(prefix, "fake-wine64-preloader")
+        with open(fake_wine, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        try:
+            # environ returns {} (simulating EACCES); maps shows the prefix;
+            # cmdline shows the wine loader.
+            with mock.patch.object(wine_env, "_read_proc_environ", return_value={}), \
+                    mock.patch.object(wine_env, "_read_proc_maps",
+                                      return_value=f"7f00 r-xp 0001 01:02 3 {prefix}/drive_c/windows/system32/kernel32.dll\n"), \
+                    mock.patch.object(wine_env, "_read_proc_cmdline",
+                                      return_value=[fake_wine, "game.exe"]), \
+                    mock.patch.object(wine_env, "_read_proc_ppid", return_value=0), \
+                    mock.patch.object(wine_env, "_environ_readable", return_value=False), \
+                    mock.patch.object(wine_env, "_find_active_steam_prefix", return_value=None):
+                info = wine_env.inspect_wine_process(1234)
+            assert info is not None
+            self.assertEqual(info.wine_prefix, prefix)
+            self.assertEqual(info.wine_bin, fake_wine)
+            # WINEPREFIX/WINELOADER guaranteed in the launch env.
+            self.assertEqual(info.env["WINEPREFIX"], prefix)
+            self.assertEqual(info.env["WINELOADER"], fake_wine)
+        finally:
+            shutil.rmtree(prefix, ignore_errors=True)
+
+    def test_steam_library_roots_parses_vdf(self):
+        import tempfile
+        import shutil
+        home = tempfile.mkdtemp(prefix="home-")
+        steam = os.path.join(home, ".steam", "steam")
+        lib = tempfile.mkdtemp(prefix="lib-")
+        os.makedirs(os.path.join(steam, "steamapps"))
+        with open(os.path.join(steam, "steamapps", "libraryfolders.vdf"), "w") as fh:
+            fh.write(f'"libraryfolders"\n{{\n\t"1"\n\t{{\n\t\t"path"\t\t"{lib}"\n\t}}\n}}\n')
+        try:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                roots = wine_env._steam_library_roots()
+            self.assertIn(os.path.realpath(steam), roots)
+            self.assertIn(os.path.realpath(lib), roots)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(lib, ignore_errors=True)
+
+
 class WaylandDetectionTests(unittest.TestCase):
     """Pure-Wayland compositor CLIs (hyprctl / swaymsg) yield a focused PID."""
 

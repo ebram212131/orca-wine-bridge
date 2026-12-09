@@ -44,7 +44,9 @@ wine child does not need it for prefix operation.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import time
 import zlib
 from dataclasses import dataclass, field
 
@@ -282,6 +284,178 @@ def _read_proc_ppid(pid: int) -> int:
     return 0
 
 
+# --- ptrace-safe fallbacks ------------------------------------------------
+#
+# On distros with ``kernel.yama.ptrace_scope = 1`` (the Ubuntu/Debian
+# default), a process may NOT read ``/proc/<other-pid>/environ`` unless the
+# other process is its descendant. Orca is not a parent of a Steam/launcher
+# game, so ``_read_proc_environ(game_pid)`` returns EACCES and every Wine
+# variable is lost — the bridge then launched the agent into ``~/.wine``
+# (the wrong prefix) and the agent never connected. The helpers below recover
+# the prefix and loader from proc files that ARE readable without ptrace
+# (``cmdline``, ``comm``, ``status``) and, where permitted, ``maps``; and as a
+# last resort they scan the Steam compatdata tree for the prefix that is
+# active right now. Enable verbose logging with ``ORCA_WINE_BRIDGE_DEBUG=1``.
+
+_DEBUG_LOG_PATH: str | None = None
+
+
+def _debug_log(msg: str) -> None:
+    """Append a line to the debug log when ORCA_WINE_BRIDGE_DEBUG is set."""
+    if not os.environ.get("ORCA_WINE_BRIDGE_DEBUG"):
+        return
+    global _DEBUG_LOG_PATH
+    if _DEBUG_LOG_PATH is None:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        _DEBUG_LOG_PATH = os.path.join(base, "orca", "wine-bridge-debug.log")
+    try:
+        os.makedirs(os.path.dirname(_DEBUG_LOG_PATH), exist_ok=True)
+        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _read_proc_maps(pid: int) -> str:
+    """Read ``/proc/<pid>/maps``; returns "" on EACCES (ptrace_scope=1)."""
+    try:
+        with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _derive_prefix_from_maps(maps_text: str) -> str | None:
+    """Extract a Wine prefix from mapped DLL paths in ``/proc/<pid>/maps``.
+
+    A Wine process maps files like
+    ``/<prefix>/drive_c/windows/system32/kernel32.dll``; the directory above
+    ``/drive_c`` is the prefix. Returns the first real directory found, or
+    None when maps is empty/unreadable or no such path appears.
+    """
+    for line in maps_text.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        path = parts[-1]
+        idx = path.find("/drive_c/")
+        if idx > 0:
+            candidate = path[:idx]
+            if os.path.isdir(candidate):
+                return candidate
+    return None
+
+
+def _wineloader_from_cmdline(cmdline: list[str]) -> str | None:
+    """Resolve the wine binary from argv[0] when WINELOADER is unavailable.
+
+    ``/proc/<pid>/cmdline`` is readable without ptrace, and for a Wine
+    process argv[0] is the loader (e.g.
+    ``.../Proton 9/files/bin/wine64-preloader``). Used as the WINELOADER
+    fallback when ``environ`` was blocked.
+    """
+    if not cmdline:
+        return None
+    cand = cmdline[0]
+    if not cand:
+        return None
+    base = os.path.basename(cand).lower()
+    if "wine" in base and os.path.exists(cand):
+        return cand
+    return None
+
+
+def _steam_library_roots() -> list[str]:
+    """All Steam library roots that may hold a ``steamapps/compatdata`` tree."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    home = os.path.expanduser("~")
+    for primary in (
+        os.path.join(home, ".steam", "steam"),
+        os.path.join(home, ".local", "share", "Steam"),
+        os.path.join(home, ".steam", "root"),
+    ):
+        real = os.path.realpath(primary) if os.path.isdir(primary) else ""
+        if real and real not in seen:
+            seen.add(real)
+            roots.append(real)
+    # Parse steamapps/libraryfolders.vdf for additional library paths.
+    for root in list(roots):
+        vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
+        try:
+            with open(vdf, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+            p = match.group(1).replace("\\\\", "/")
+            real = os.path.realpath(p) if os.path.isdir(p) else ""
+            if real and real not in seen:
+                seen.add(real)
+                roots.append(real)
+    return roots
+
+
+def _find_active_steam_prefix(wine_bin_hint: str = "") -> str | None:
+    """Best-effort: the Proton compatdata prefix active right now.
+
+    Scans every Steam library's ``steamapps/compatdata/<appid>/pfx`` for one
+    whose ``system.reg`` was touched recently (the running game keeps it
+    warm), preferring a prefix whose Proton version matches the loader hint.
+    Used only when ``environ`` could not be read, so the bridge still finds
+    the right prefix under ``ptrace_scope=1``.
+    """
+    now = time.time()
+    hint_lower = wine_bin_hint.lower()
+    scored: list[tuple[float, int, str]] = []
+    for root in _steam_library_roots():
+        compat = os.path.join(root, "steamapps", "compatdata")
+        if not os.path.isdir(compat):
+            continue
+        try:
+            entries = os.listdir(compat)
+        except OSError:
+            continue
+        for appid in entries:
+            pfx = os.path.join(compat, appid, "pfx")
+            reg = os.path.join(pfx, "system.reg")
+            try:
+                mtime = os.path.getmtime(reg)
+            except OSError:
+                continue
+            if now - mtime > 7200:  # not active in the last 2 hours
+                continue
+            # Prefer a prefix whose tracked Proton version matches the loader.
+            score = 1
+            try:
+                with open(os.path.join(pfx, "system.reg"), "r",
+                          encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(4096)
+                if hint_lower and any(
+                    part.lower() in head.lower()
+                    for part in ("proton", "ge-proton")
+                ):
+                    score = 2
+            except OSError:
+                pass
+            scored.append((mtime, score, pfx))
+    if not scored:
+        return None
+    # Highest score, then most recently modified.
+    scored.sort(key=lambda t: (t[1], t[0]), reverse=True)
+    return scored[0][2]
+
+
+def _environ_readable(pid: int) -> bool:
+    """True when ``/proc/<pid>/environ`` is openable (ptrace permits it)."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as _fh:
+            return True
+    except OSError:
+        return False
+
+
+
 def _collect_wine_env(pid: int) -> dict[str, str]:
     """Wine/launcher environment for ``pid``, walking the parent tree if needed.
 
@@ -387,16 +561,53 @@ def inspect_wine_process(pid: int, default_prefix: str = "~/.wine") -> WineProce
     commands). For Proton/CrossOver/Heroic/Lutris/Bottles this carries
     WINEDLLPATH/WINESERVER/CX_*/STEAM_COMPAT_* so the launcher's wine
     targets the right prefix instead of silently failing.
+
+    When ``/proc/<pid>/environ`` is unreadable (Ubuntu/Debian ship
+    ``kernel.yama.ptrace_scope=1`` by default, which blocks reading another
+    process's environ unless it is your descendant — and Orca is not a parent
+    of a Steam/launcher game), the prefix is recovered from ``/proc/<pid>/maps``
+    or, failing that, an active-prefix scan of the Steam compatdata tree, and
+    the loader from ``/proc/<pid>/cmdline`` (both readable without ptrace).
+    WINEPREFIX and WINELOADER are then written into the launch env explicitly
+    so the supervisor still targets the right prefix.
     """
     if pid <= 0:
         return None
     proc_env = _collect_wine_env(pid)
-    wine_prefix = _derive_prefix(proc_env, default_prefix)
+    cmdline = _read_proc_cmdline(pid)
+    environ_ok = _has_wine_env(proc_env)
+    method = "environ" if environ_ok else "fallback"
+    if environ_ok:
+        wine_prefix = _derive_prefix(proc_env, default_prefix)
+        wine_bin = _resolve_wine_bin(proc_env)
+    else:
+        # environ blocked/stripped — recover from ptrace-safe proc files.
+        wine_bin = _resolve_wine_bin(proc_env)
+        loader_from_cmd = _wineloader_from_cmdline(cmdline)
+        if loader_from_cmd and (not wine_bin
+                                or wine_bin == (shutil.which("wine") or "/usr/bin/wine")):
+            wine_bin = loader_from_cmd
+        maps = _read_proc_maps(pid)
+        wine_prefix = _derive_prefix_from_maps(maps)
+        if not wine_prefix:
+            wine_prefix = _find_active_steam_prefix(wine_bin)
+        if not wine_prefix:
+            wine_prefix = _derive_prefix(proc_env, default_prefix)
     display = proc_env.get("DISPLAY") or os.environ.get("DISPLAY")
     wayland_display = proc_env.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    wine_bin = _resolve_wine_bin(proc_env)
     launch_env = _forward_env(proc_env)
+    # Guarantee WINEPREFIX/WINELOADER reach the supervisor even when environ
+    # was blocked, so the agent launches into the recovered prefix with the
+    # recovered loader rather than the system wine against ~/.wine.
+    launch_env["WINEPREFIX"] = wine_prefix
+    if wine_bin:
+        launch_env["WINELOADER"] = wine_bin
     launcher = _detect_launcher(proc_env, wine_bin)
+    _debug_log(
+        f"inspect pid={pid} method={method} environ_readable={_environ_readable(pid)} "
+        f"prefix={wine_prefix} wine_bin={wine_bin} launcher={launcher} "
+        f"cmdline0={cmdline[0] if cmdline else ''}"
+    )
     return WineProcessInfo(
         pid=pid,
         wine_prefix=wine_prefix,

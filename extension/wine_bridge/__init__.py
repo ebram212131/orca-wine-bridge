@@ -45,6 +45,7 @@ from .bridge_version import BRIDGE_VERSION
 from .client import WineBridgeClient
 from .presentation import format_node
 from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
+from .wine_env import _debug_log
 
 log = logging.getLogger(__name__)
 
@@ -366,7 +367,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.7.0"
+    VERSION = "0.7.1"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -488,11 +489,37 @@ class WineBridge(Extension):
             parts.append(f"launcher {active_info.launcher}")
         if os.environ.get("DISPLAY") and shutil.which("xprop"):
             parts.append("X11 window detection available")
+        elif shutil.which("hyprctl") or shutil.which("swaymsg"):
+            parts.append("Wayland compositor detection available")
         else:
-            parts.append("X11 window detection unavailable, socket polling only")
+            parts.append("window detection unavailable, socket polling only")
+        # Diagnose the focused window: is it Wine, can we read its environ,
+        # and what prefix/loader would we use? This is the key diagnostic for
+        # the common Steam/Proton failure where ptrace_scope blocks environ.
         wid, pid, wm_class = _get_x11_active_window_info()
-        if wid:
+        if not wid and (shutil.which("hyprctl") or shutil.which("swaymsg")):
+            pid, wm_class = _get_wayland_active_window_info()
+        if pid > 0:
+            is_wine = _is_wine_focus(pid, wm_class)
+            parts.append("focused window is " + ("Wine" if is_wine else "not Wine"))
+            if is_wine:
+                from .wine_env import _environ_readable, _has_wine_env, _read_proc_environ
+                env_ok = _environ_readable(pid)
+                proc_env = _read_proc_environ(pid)
+                if env_ok and _has_wine_env(proc_env):
+                    parts.append("prefix source environ")
+                elif env_ok:
+                    parts.append("environ readable but no Wine vars (fallback scan used)")
+                else:
+                    parts.append(
+                        "environ unreadable (ptrace_scope) — prefix recovered from "
+                        "maps/cmdline/compatdata scan; set ptrace_scope=0 for full env"
+                    )
+        elif wid:
             parts.append("focused window is " + ("Wine" if _is_x11_wine_window(pid, wm_class) else "not Wine"))
+        if os.environ.get("ORCA_WINE_BRIDGE_DEBUG"):
+            from .wine_env import _DEBUG_LOG_PATH
+            parts.append(f"debug log at {_DEBUG_LOG_PATH}")
         self.controller.present_message_internal(". ".join(parts) + ".")
         return True
 
@@ -937,60 +964,88 @@ class WineBridge(Extension):
         if not launch or not self.settings.get("launch-agents", default=True):
             return None
 
+        # Build the candidate wine-command chain. The captured WINELOADER is
+        # tried first; if the prefix is a Steam/Proton/UMU one and umu-run is
+        # available, it is the next fallback (umu-run sets up the Steam Runtime
+        # that Proton's wine needs to actually exec from the host — without it
+        # the Proton wine binary often fails to find its libs and exits
+        # silently, which is the most common real-world failure); the system
+        # wine is a last resort for plain ~/.wine prefixes.
+        candidates: list[str] = []
+        if info.wine_bin and os.path.exists(info.wine_bin):
+            candidates.append(info.wine_bin)
+        is_protonish = ("STEAM_COMPAT_DATA_PATH" in info.env
+                        or info.launcher.startswith("Proton"))
+        umu = shutil.which("umu-run") or shutil.which("umu")
+        if is_protonish and umu and umu not in candidates:
+            candidates.append(umu)
+        sys_wine = shutil.which("wine") or "/usr/bin/wine"
+        if sys_wine not in candidates and os.path.exists(sys_wine):
+            candidates.append(sys_wine)
+        if not candidates:
+            log.warning("WineBridge: no usable wine binary found for %s", info.wine_prefix)
+            _debug_log(f"launch no-candidates prefix={info.wine_prefix}")
+            return None
+
         proc = self._procs.get(info.wine_prefix)
-        if proc is None or proc.poll() is not None:
-            # Forward the Wine/Proton-relevant environment captured from the
-            # focused process (WINEDLLPATH, WINESERVER, STEAM_COMPAT_*, ...)
-            # so the supervisor spawns Proton's wine with Proton's own search
-            # paths and server — the system wine cannot target a Proton prefix.
+        if proc is not None and proc.poll() is None:
+            # Supervisor already running — try to connect before relaunching.
+            client = self._connect_to_agent(info)
+            if client is not None:
+                return client
+            self._kill_supervisor(info.wine_prefix)
+
+        for wine_cmd in candidates:
+            _debug_log(f"launch attempt prefix={info.wine_prefix} wine_cmd={wine_cmd}")
             env = dict(info.env) if info.env else os.environ.copy()
             env["WINEPREFIX"] = info.wine_prefix
+            env["WINELOADER"] = wine_cmd
             if info.display:
                 env["DISPLAY"] = info.display
             if info.wayland_display:
                 env["WAYLAND_DISPLAY"] = info.wayland_display
+            agent64 = _NVDA_EXE if os.path.isfile(_NVDA_EXE) else _AGENT_EXE
+            sock_cmd = [_SOCK_BIN, "--sock", info.sock_path, "--wine", wine_cmd]
+            if os.path.isfile(_AGENT32_EXE):
+                sock_cmd += ["--agent", agent64, "--agent32", _AGENT32_EXE]
+            else:
+                sock_cmd += ["--agent", agent64]
             try:
-                sock_cmd = [
-                    _SOCK_BIN,
-                    "--sock",
-                    info.sock_path,
-                    "--wine",
-                    info.wine_bin,
-                ]
-                # Both bitnesses run side by side: a 64-bit agent cannot read
-                # a 32-bit program's controls (and vice versa), so the 32-bit
-                # (WoW64) agent is launched beside the 64-bit one whenever its
-                # binary ships. The 64-bit one is launched under the process
-                # name real NVDA runs (nvda.exe) when that copy exists, so
-                # process-list scans detect the stand-in too; the 32-bit agent
-                # keeps its own name — no nvda_slave.exe, see the constants
-                # above.
-                if os.path.isfile(_NVDA_EXE):
-                    agent64 = _NVDA_EXE
-                else:
-                    agent64 = _AGENT_EXE
-                if os.path.isfile(_AGENT32_EXE):
-                    sock_cmd += ["--agent", agent64, "--agent32", _AGENT32_EXE]
-                else:
-                    sock_cmd += ["--agent", agent64]
                 proc = subprocess.Popen(
-                    sock_cmd,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    sock_cmd, env=env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 self._procs[info.wine_prefix] = proc
-                log.info("WineBridge: launched sock supervisor pid=%s on %s", proc.pid, info.sock_path)
+                log.info("WineBridge: launched sock supervisor pid=%s wine=%s on %s",
+                         proc.pid, wine_cmd, info.sock_path)
             except OSError as error:
-                log.warning("WineBridge: failed to launch sock supervisor: %s", error)
-                return None
+                log.warning("WineBridge: failed to launch supervisor with %s: %s",
+                            wine_cmd, error)
+                _debug_log(f"launch popen-failed wine_cmd={wine_cmd} err={error}")
+                continue
+            client = self._connect_to_agent(info)
+            if client is not None:
+                _debug_log(f"launch OK wine_cmd={wine_cmd}")
+                return client
+            # This wine command did not bring the agent up (wrong wine for the
+            # prefix, missing Steam Runtime libs, etc.) — kill it and try the
+            # next candidate.
+            _debug_log(f"launch no-response wine_cmd={wine_cmd}; trying next candidate")
+            self._kill_supervisor(info.wine_prefix)
+        log.warning("WineBridge: all wine candidates failed for %s (tried %s)",
+                    info.wine_prefix, candidates)
+        _debug_log(f"launch exhausted candidates={candidates} prefix={info.wine_prefix}")
+        return None
 
+    def _connect_to_agent(self, info: WineProcessInfo) -> WineBridgeClient | None:
+        """Wait for the supervisor's agent to answer a version-checked ping."""
         client = WineBridgeClient(
             sock_path=info.sock_path,
             on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
         )
         for _ in range(40):
             if self._stop_event.is_set():
+                client.close()
                 return None
             if os.path.exists(info.sock_path):
                 try:
@@ -998,14 +1053,31 @@ class WineBridge(Extension):
                     resp = client.ping_info(timeout=1.0)
                     if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
                         self._clients[info.wine_prefix] = client
-                        log.info("WineBridge: connected to agent on %s (version=%s)", info.sock_path, BRIDGE_VERSION)
+                        log.info("WineBridge: connected to agent on %s (version=%s)",
+                                 info.sock_path, BRIDGE_VERSION)
                         return client
                     client.close()
                 except OSError:
                     pass
             time.sleep(0.15)
-        log.warning("WineBridge: timed out waiting for agent on %s", info.sock_path)
+        client.close()
         return None
+
+    def _kill_supervisor(self, prefix: str) -> None:
+        """Terminate the supervisor (and its wine children) for a prefix."""
+        proc = self._procs.pop(prefix, None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Event handling and presentation

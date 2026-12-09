@@ -260,11 +260,42 @@ always the launcher's doing, never the bridge's.
 
 ### Launcher troubleshooting
 
+- **The agent never comes up for a Steam/Proton game (the common case).**
+  On Ubuntu/Debian the default `kernel.yama.ptrace_scope=1` blocks Orca
+  from reading `/proc/<game-pid>/environ` (the game is not Orca's child),
+  so `WINEPREFIX`/`WINELOADER` are invisible. The bridge now recovers the
+  prefix from `/proc/<pid>/maps` (mapped Wine DLL paths), the loader from
+  `/proc/<pid>/cmdline`, and as a last resort an active-prefix scan of the
+  Steam compatdata tree — so it works without any system change. If you
+  still have trouble, the cleanest fix is to relax ptrace so the *full*
+  env (WINEDLLPATH, WINESERVER, STEAM_COMPAT_*) is readable too:
+  ```sh
+  echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+  # persist across reboots:
+  echo 'kernel.yama.ptrace_scope = 0' | sudo tee /etc/sysctl.d/99-ptrace.conf
+  sudo sysctl -p /etc/sysctl.d/99-ptrace.conf
+  ```
+  Press **Orca+Shift+B**: the status report now says whether the prefix was
+  found from ``environ`` or the ``fallback`` (maps/cmdline/compatdata scan),
+  and warns when environ was unreadable.
+- **See exactly what is happening.** Set `ORCA_WINE_BRIDGE_DEBUG=1` before
+  starting Orca; every detection and launch attempt is logged to
+  `~/.local/state/orca/wine-bridge-debug.log` (the status report shows the
+  path). The log records which PID was focused, whether environ was
+  readable, the derived prefix/loader, each wine command tried in the launch
+  fallback chain, and why any candidate failed.
 - **The bridge says nothing for a game.** Make sure the *game* window has
   focus (not the launcher's own window) and that `xprop` is installed — the
   watcher keys off `_NET_ACTIVE_WINDOW`. Press **Orca+Shift+B** for a status
   report: it tells you whether detection is available, whether the focused
-  window is seen as Wine, and which launcher owns the active prefix.
+  window is seen as Wine, which launcher owns the prefix, and the prefix
+  source.
+- **Proton wine fails to exec from the host (Steam Runtime libs).** When a
+  Proton game runs inside the Steam Linux Runtime, Proton's wine binary may
+  not find its runtime libraries from the host. The bridge now retries the
+  launch through `umu-run` (the UMU launcher sets up the Steam Runtime)
+  when the direct Proton wine exec fails — install `umu-run` if it is not
+  already present, and the fallback is automatic.
 - **`~/.local/share/orca/extensions/wine_bridge` was updated but nothing
   changed.** Orca 51 requires explicit re-approval after any extension file
   change: `orca --approve-extension wine_bridge`, then restart Orca.
