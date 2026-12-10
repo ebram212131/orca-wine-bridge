@@ -214,6 +214,7 @@ def _deploy_uia_proxy_dlls(
     uiautomationcore.dll to mirror.
     """
     staged = False
+    proxy_in_place = False  # True once our proxy is the uiautomationcore.dll
     for src, dirname in ((_UIA64_DLL, "system32"), (_UIA32_DLL, "syswow64")):
         if not os.path.isfile(src):
             continue
@@ -224,7 +225,7 @@ def _deploy_uia_proxy_dlls(
         real = os.path.join(sys_dir, "wine_bridge_realuia.dll")
         if os.path.isfile(cur):
             if _is_uia_proxy(cur):
-                pass  # ours already; wine_bridge_realuia.dll beside it holds the original
+                proxy_in_place = True  # ours already; realuia beside it holds the original
             else:
                 # Keep Wine's implementation as the forwarding target.
                 try:
@@ -239,21 +240,106 @@ def _deploy_uia_proxy_dlls(
                     or not _is_uia_proxy(cur)):
                 shutil.copy2(src, cur)
                 staged = True
-        except OSError:
-            pass
-    if staged:
+                proxy_in_place = True
+        except OSError as err:
+            _debug_log(f"uia deploy: copy FAILED {dirname}: {err!r}")
+    _debug_log(
+        f"uia deploy: prefix={wine_prefix} staged={staged} proxy_in_place={proxy_in_place} "
+        f"wine_bin={wine_bin}"
+    )
+    # ALWAYS re-assert the DllOverride when the proxy is in place — not only
+    # when it was just staged. Proton and Steam prefix updates (wineboot -u on
+    # each launch, prefix recreation on tool change) can wipe
+    # HKCU\Software\Wine\DllOverrides between sessions, so a proxy DLL that was
+    # deployed last time still sits in system32 but Wine loads the builtin
+    # instead because the override is gone -> UIA notifications silently stop.
+    # Re-asserting on every focus keeps the override alive in every prefix.
+    if proxy_in_place:
         env = dict(prefix_env) if prefix_env is not None else os.environ.copy()
         env["WINEPREFIX"] = wine_prefix
+        override_ok = False
         try:
-            subprocess.Popen(
+            result = subprocess.run(
                 [wine_bin, "reg", "add", r"HKCU\Software\Wine\DllOverrides",
                  "/v", "uiautomationcore", "/d", "native,builtin", "/f"],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=8,
             )
-        except OSError:
-            pass
+            override_ok = result.returncode == 0
+            _debug_log(f"uia deploy: reg add returncode={result.returncode} ok={override_ok}")
+        except (OSError, subprocess.SubprocessError) as err:
+            _debug_log(f"uia deploy: reg add FAILED: {err!r}")
+        # Fallback: write the override straight into the prefix's user.reg.
+        # `wine reg add` can fail when the wineserver is busy or the launcher's
+        # wine binary mismatches the prefix; user.reg is a plain text file we
+        # can patch directly so the override survives the next wineboot.
+        if not override_ok:
+            _uia_write_override_to_userreg(wine_prefix)
+        # Verify the override actually landed (reg add or user.reg), and log.
+        present = _uia_override_present(wine_prefix)
+        _debug_log(f"uia deploy: override present in user.reg={present} prefix={wine_prefix}")
+
+
+def _uia_override_present(wine_prefix: str) -> bool:
+    """True when the uiautomationcore DllOverride is in the prefix's user.reg."""
+    try:
+        with open(os.path.join(wine_prefix, "user.reg"), "r",
+                  encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    return ('"uiautomationcore"' in text
+            and "native,builtin" in text
+            and "DllOverrides" in text)
+
+
+def _uia_write_override_to_userreg(wine_prefix: str) -> None:
+    """Write the uiautomationcore DllOverride directly into user.reg.
+
+    Fallback for when ``wine reg add`` cannot run (wrong wine binary for the
+    prefix, wineserver busy, Steam Runtime container). user.reg is a Wine
+    registry text file; the DllOverrides section already exists in any
+    initialised prefix, so we make sure the line is present under it.
+    """
+    path = os.path.join(wine_prefix, "user.reg")
+    if not os.path.isfile(path):
+        _debug_log(f"uia deploy: user.reg missing at {path}")
+        return
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as err:
+        _debug_log(f"uia deploy: user.reg read FAILED: {err!r}")
+        return
+    line = '"uiautomationcore"="native,builtin"'
+    if line in text:
+        return  # already present
+    section = "[Software\\\\Wine\\\\DllOverrides]"
+    # user.reg uses escaped backslashes in section headers.
+    needle_variants = (section, "[Software\\Wine\\DllOverrides]")
+    insert_at = -1
+    for needle in needle_variants:
+        idx = text.find(needle)
+        if idx >= 0:
+            insert_at = idx + len(needle)
+            break
+    if insert_at < 0:
+        # No DllOverrides section yet — append one.
+        text = text.rstrip() + "\n\n" + section + "\n" + line + "\n"
+    else:
+        # Insert right after the section header line.
+        nl = text.find("\n", insert_at)
+        if nl < 0:
+            nl = len(text)
+        text = text[:nl + 1] + line + "\n" + text[nl + 1:]
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        _debug_log("uia deploy: wrote override to user.reg fallback")
+    except OSError as err:
+        _debug_log(f"uia deploy: user.reg write FAILED: {err!r}")
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -377,7 +463,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.7.4"
+    VERSION = "0.7.6"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"

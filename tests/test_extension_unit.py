@@ -535,6 +535,80 @@ class DeployLayoutTests(unittest.TestCase):
         self.assertEqual(self._popen_calls, [])
 
 
+class UIAOverrideTests(unittest.TestCase):
+    """The DllOverride for uiautomationcore must survive in every prefix —
+    Proton/Steam prefix updates can wipe HKCU\\Software\\Wine\\DllOverrides
+    between sessions, so the deploy re-asserts it (and falls back to writing
+    user.reg directly when `wine reg add` cannot run)."""
+
+    def setUp(self):
+        import tempfile
+        import wine_bridge
+        self.wb = wine_bridge
+        self.tmpdir = tempfile.mkdtemp(prefix="uia-override-")
+        self.prefix = os.path.join(self.tmpdir, "pfx")
+        os.makedirs(os.path.join(self.prefix, "drive_c", "windows", "system32"),
+                    exist_ok=True)
+        os.makedirs(os.path.join(self.prefix, "drive_c", "windows", "syswow64"),
+                    exist_ok=True)
+        self.userreg = os.path.join(self.prefix, "user.reg")
+        with open(self.userreg, "w") as fh:
+            fh.write('WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\DllOverrides]\n"winemenubuilder"=""\n')
+        # Fake the UIA proxy source DLLs with the marker _is_uia_proxy looks
+        # for, so the deploy loop runs without needing a real mingw build.
+        self._orig_uia = {}
+        for name in ("_UIA64_DLL", "_UIA32_DLL"):
+            p = os.path.join(self.tmpdir, name + ".dll")
+            with open(p, "wb") as fh:
+                fh.write(b"wine_bridge_realuia proxy payload " + name.encode())
+            self._orig_uia[name] = getattr(wine_bridge, name)
+            setattr(wine_bridge, name, p)
+
+    def tearDown(self):
+        for name, val in self._orig_uia.items():
+            setattr(self.wb, name, val)
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_override_absent_initially(self):
+        self.assertFalse(self.wb._uia_override_present(self.prefix))
+
+    def test_write_override_to_userreg_inserts_under_section(self):
+        self.wb._uia_write_override_to_userreg(self.prefix)
+        self.assertTrue(self.wb._uia_override_present(self.prefix))
+        with open(self.userreg) as fh:
+            text = fh.read()
+        self.assertLess(text.index('"uiautomationcore"="native,builtin"'),
+                        text.index('"winemenubuilder"=""'))
+
+    def test_write_override_idempotent(self):
+        self.wb._uia_write_override_to_userreg(self.prefix)
+        before = open(self.userreg).read()
+        self.wb._uia_write_override_to_userreg(self.prefix)
+        after = open(self.userreg).read()
+        self.assertEqual(before, after)
+
+    def test_write_override_appends_section_when_missing(self):
+        with open(self.userreg, "w") as fh:
+            fh.write("WINE REGISTRY Version 2\n")
+        self.wb._uia_write_override_to_userreg(self.prefix)
+        self.assertTrue(self.wb._uia_override_present(self.prefix))
+
+    def test_deploy_reasserts_override_even_when_proxy_already_in_place(self):
+        """A proxy DLL already deployed but the override wiped by a Proton
+        prefix update: the deploy must re-assert the override, not skip it."""
+        sys32 = os.path.join(self.prefix, "drive_c", "windows", "system32")
+        proxy = os.path.join(sys32, "uiautomationcore.dll")
+        with open(proxy, "wb") as fh:
+            fh.write(b"wine_bridge_realuia deployed proxy")
+        # wine_bin=/bin/false makes `reg add` fail (non-zero), forcing the
+        # user.reg fallback path — the Proton/Steam case where the launcher's
+        # wine cannot run from the host.
+        self.wb._deploy_uia_proxy_dlls(self.prefix, wine_bin="/bin/false")
+        self.assertTrue(self.wb._uia_override_present(self.prefix),
+                        "override must be re-asserted via user.reg fallback")
+
+
 class AgentLaunchEnvTests(unittest.TestCase):
     """repair_agent_launch_env: host-safe env for exec'ing the launcher's wine.
 
