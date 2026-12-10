@@ -571,42 +571,55 @@ class UIAOverrideTests(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_override_absent_initially(self):
-        self.assertFalse(self.wb._uia_override_present(self.prefix))
+        self.assertFalse(self.wb._uia_override_in_regfile(self.prefix, "user.reg"))
 
     def test_write_override_to_userreg_inserts_under_section(self):
-        self.wb._uia_write_override_to_userreg(self.prefix)
-        self.assertTrue(self.wb._uia_override_present(self.prefix))
+        self.wb._uia_write_override_to_regfile(self.prefix, "user.reg")
+        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "user.reg"))
         with open(self.userreg) as fh:
             text = fh.read()
         self.assertLess(text.index('"uiautomationcore"="native,builtin"'),
                         text.index('"winemenubuilder"=""'))
 
     def test_write_override_idempotent(self):
-        self.wb._uia_write_override_to_userreg(self.prefix)
+        self.wb._uia_write_override_to_regfile(self.prefix, "user.reg")
         before = open(self.userreg).read()
-        self.wb._uia_write_override_to_userreg(self.prefix)
+        self.wb._uia_write_override_to_regfile(self.prefix, "user.reg")
         after = open(self.userreg).read()
         self.assertEqual(before, after)
 
     def test_write_override_appends_section_when_missing(self):
         with open(self.userreg, "w") as fh:
             fh.write("WINE REGISTRY Version 2\n")
-        self.wb._uia_write_override_to_userreg(self.prefix)
-        self.assertTrue(self.wb._uia_override_present(self.prefix))
+        self.wb._uia_write_override_to_regfile(self.prefix, "user.reg")
+        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "user.reg"))
+
+    def test_write_override_to_systemreg_hklm(self):
+        # system.reg (HKLM) gets the same override — belt and suspenders.
+        sysreg = os.path.join(self.prefix, "system.reg")
+        with open(sysreg, "w") as fh:
+            fh.write('WINE REGISTRY Version 2\n\n[Software\\Wine\\DllOverrides]\n')
+        self.wb._uia_write_override_to_regfile(self.prefix, "system.reg")
+        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "system.reg"))
 
     def test_deploy_reasserts_override_even_when_proxy_already_in_place(self):
         """A proxy DLL already deployed but the override wiped by a Proton
-        prefix update: the deploy must re-assert the override, not skip it."""
+        prefix update: the deploy must re-assert the override (user.reg +
+        system.reg + reg add), not skip it."""
         sys32 = os.path.join(self.prefix, "drive_c", "windows", "system32")
         proxy = os.path.join(sys32, "uiautomationcore.dll")
         with open(proxy, "wb") as fh:
             fh.write(b"wine_bridge_realuia deployed proxy")
-        # wine_bin=/bin/false makes `reg add` fail (non-zero), forcing the
-        # user.reg fallback path — the Proton/Steam case where the launcher's
-        # wine cannot run from the host.
+        # Add a system.reg so both reg files exist for the layered write.
+        with open(os.path.join(self.prefix, "system.reg"), "w") as fh:
+            fh.write('WINE REGISTRY Version 2\n\n[Software\\Wine\\DllOverrides]\n')
+        # wine_bin=/bin/false makes `reg add` fail, but the user.reg/system.reg
+        # direct writes are the persistent backbone and must still land.
         self.wb._deploy_uia_proxy_dlls(self.prefix, wine_bin="/bin/false")
-        self.assertTrue(self.wb._uia_override_present(self.prefix),
-                        "override must be re-asserted via user.reg fallback")
+        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "user.reg"),
+                        "override must be re-asserted in user.reg")
+        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "system.reg"),
+                        "override must be re-asserted in system.reg")
 
 
 class AgentLaunchEnvTests(unittest.TestCase):
