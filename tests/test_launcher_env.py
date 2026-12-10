@@ -468,6 +468,7 @@ class AncestorMergeTests(unittest.TestCase):
         with open(wine_bin, "w") as fh:
             fh.write("#!/bin/sh\n")
         pfx = tempfile.mkdtemp(prefix="pfx-")
+        os.makedirs(proton + "/lib", exist_ok=True)  # real dir: container-path pruning keeps existing paths
         try:
             environ_map = {
                 100: {"WINEPREFIX": pfx, "STEAM_COMPAT_DATA_PATH": os.path.dirname(pfx),

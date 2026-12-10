@@ -13,6 +13,7 @@ absent.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import unittest
 from unittest import mock
@@ -39,17 +40,35 @@ class ForwardEnvTests(unittest.TestCase):
         self._patch.stop()
 
     def test_wine_core_vars_are_forwarded(self):
-        proc_env = {
-            "WINEPREFIX": "/compatdata/123/pfx",
-            "WINELOADER": "/proton/files/bin/wine",
-            "WINESERVER": "/proton/files/bin/wineserver",
-            "WINEDLLPATH": "/proton/files/lib64/wine:/proton/files/lib/wine",
-            "WINEESYNC": "1",
-            "WINEFSYNC": "1",
-        }
-        out = wine_env._forward_env(proc_env)
-        for key, value in proc_env.items():
-            self.assertEqual(out[key], value, f"{key} should be forwarded")
+        import tempfile
+
+        # Host-existing paths: container-only paths are pruned, so the test
+        # build layout must exist on disk like a real Proton install does.
+        build = tempfile.mkdtemp(prefix="proton-build-")
+        bin_dir = os.path.join(build, "bin")
+        lib64 = os.path.join(build, "lib64")
+        lib = os.path.join(build, "lib")
+        for d in (bin_dir, lib64, lib):
+            os.makedirs(d)
+        loader = os.path.join(bin_dir, "wine")
+        server = os.path.join(bin_dir, "wineserver")
+        for f in (loader, server):
+            with open(f, "w") as fh:
+                fh.write("#!/bin/sh\n")
+        try:
+            proc_env = {
+                "WINEPREFIX": "/compatdata/123/pfx",
+                "WINELOADER": loader,
+                "WINESERVER": server,
+                "WINEDLLPATH": lib64 + ":" + lib,
+                "WINEESYNC": "1",
+                "WINEFSYNC": "1",
+            }
+            out = wine_env._forward_env(proc_env)
+            for key, value in proc_env.items():
+                self.assertEqual(out[key], value, f"{key} should be forwarded")
+        finally:
+            shutil.rmtree(build, ignore_errors=True)
 
     def test_steam_compat_vars_are_forwarded(self):
         proc_env = {
@@ -99,18 +118,28 @@ class ForwardEnvTests(unittest.TestCase):
         out = wine_env._forward_env({"LD_PRELOAD": "/lib/gameoverlay.so"})
         self.assertNotIn("LD_PRELOAD", out)
 
-    def test_unrelated_game_vars_are_dropped(self):
+    def test_unrelated_game_vars_are_cloned_verbatim(self):
+        # The launch env is a FULL clone of the game's environ: the agent
+        # must join the running session under the very variables that
+        # session runs under, so unrelated launcher vars pass through too.
         out = wine_env._forward_env({"GAME_CONFIG": "x", "MY_APP_TOKEN": "secret"})
-        self.assertNotIn("GAME_CONFIG", out)
-        self.assertNotIn("MY_APP_TOKEN", out)
+        self.assertEqual(out.get("GAME_CONFIG"), "x")
+        self.assertEqual(out.get("MY_APP_TOKEN"), "secret")
 
-    def test_host_env_is_preserved_and_overlaid(self):
-        with mock.patch.dict(os.environ, {"MY_HOST_VAR": "host", "PATH": "/usr/bin"}):
+    def test_host_essentials_are_injected_only_when_missing(self):
+        # Host essentials (display, runtime dir, session bus) are added only
+        # when the captured environ lacks them; other host vars are NOT
+        # merged into the clone — the game session's env is authoritative.
+        with mock.patch.dict(os.environ, {"MY_HOST_VAR": "host",
+                                          "DISPLAY": ":1",
+                                          "PATH": "/usr/bin"}):
             out = wine_env._forward_env({"WINEPREFIX": "/pfx", "PATH": "/proton/bin"})
-        self.assertEqual(out["MY_HOST_VAR"], "host")
+        self.assertNotIn("MY_HOST_VAR", out)
         self.assertEqual(out["WINEPREFIX"], "/pfx")
-        # The process value wins over the host value for forwarded keys.
         self.assertEqual(out["PATH"], "/proton/bin")
+        self.assertEqual(out["DISPLAY"], ":1")
+        out2 = wine_env._forward_env({"DISPLAY": ":0"})
+        self.assertEqual(out2["DISPLAY"], ":0")
 
 
 class ResolveWineBinTests(unittest.TestCase):
@@ -200,18 +229,25 @@ class InspectWineProcessTests(unittest.TestCase):
         fake_wine = os.path.join(pfx, "fake-wine")
         with open(fake_wine, "w") as fh:
             fh.write("#!/bin/sh\n")
+        fake_server = os.path.join(pfx, "fake-wineserver")
+        with open(fake_server, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        lib64 = os.path.join(pfx, "lib64")
+        lib = os.path.join(pfx, "lib")
+        os.makedirs(lib64, exist_ok=True)
+        os.makedirs(lib, exist_ok=True)
         try:
             proton_env = {
                 "WINEPREFIX": pfx,
                 "WINELOADER": fake_wine,
-                "WINESERVER": os.path.join(pfx, "fake-wineserver"),
-                "WINEDLLPATH": os.path.join(pfx, "lib64") + ":" + os.path.join(pfx, "lib"),
+                "WINESERVER": fake_server,
+                "WINEDLLPATH": lib64 + ":" + lib,
                 "STEAM_COMPAT_DATA_PATH": compat,
                 "STEAM_COMPAT_APP_ID": "42",
                 "DISPLAY": ":0",
                 "PATH": "/usr/bin",
                 "LD_PRELOAD": "/lib/overlay.so",  # must be dropped
-                "GAME_SECRET": "nope",  # must be dropped
+                "GAME_SECRET": "nope",  # full clone: stays
             }
             with mock.patch.object(wine_env, "_read_proc_environ", return_value=proton_env):
                 info = wine_env.inspect_wine_process(1234)
@@ -225,9 +261,10 @@ class InspectWineProcessTests(unittest.TestCase):
             self.assertEqual(info.env["WINESERVER"], proton_env["WINESERVER"])
             self.assertEqual(info.env["STEAM_COMPAT_APP_ID"], "42")
             self.assertEqual(info.display, ":0")
-            # ...and drops LD_PRELOAD + unrelated game vars.
+            # ...and drops LD_PRELOAD while cloning the rest verbatim.
             self.assertNotIn("LD_PRELOAD", info.env)
-            self.assertNotIn("GAME_SECRET", info.env)
+            self.assertNotIn("WINESERVERSOCKET", info.env)
+            self.assertEqual(info.env.get("GAME_SECRET"), "nope")
         finally:
             shutil.rmtree(compat, ignore_errors=True)
 
