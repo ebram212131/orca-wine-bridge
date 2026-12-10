@@ -247,57 +247,23 @@ def _deploy_uia_proxy_dlls(
         f"uia deploy: prefix={wine_prefix} staged={staged} proxy_in_place={proxy_in_place} "
         f"wine_bin={wine_bin}"
     )
-    # ALWAYS re-assert the DllOverride when the proxy is in place — not only
-    # when it was just staged. The override is written in LAYERS so it survives
-    # every launcher's prefix handling:
-    #   1. user.reg direct write  — the most persistent; survives wineboot -u
-    #      prefix updates (the Linux-gaming community's "most reliable method").
-    #      Always done, not only as a fallback — it is the source of truth the
-    #      next prefix init reads.
-    #   2. system.reg direct write — HKLM\Software\Wine\DllOverrides, belt and
-    #      suspenders alongside the HKCU user.reg entry.
-    #   3. `wine reg add` against the live registry — so processes started
-    #      later THIS session (a game's child process, a re-launched app before
-    #      the next prefix init) also see the override without waiting for a
-    #      wineboot.
-    # WINEDLLOVERRIDES (the env var) would be even more authoritative, but it
-    # is read only at wine process startup and cannot be injected into a game
-    # that is already running — the registry files are the only persistent,
-    # launcher-independent mechanism, so they are the backbone here.
-    if proxy_in_place:
-        env = dict(prefix_env) if prefix_env is not None else os.environ.copy()
-        env["WINEPREFIX"] = wine_prefix
-        _uia_write_override_to_regfile(wine_prefix, "user.reg")
-        _uia_write_override_to_regfile(wine_prefix, "system.reg")
-        try:
-            result = subprocess.run(
-                [wine_bin, "reg", "add", r"HKCU\Software\Wine\DllOverrides",
-                 "/v", "uiautomationcore", "/d", "native,builtin", "/f"],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-            )
-            _debug_log(f"uia deploy: reg add returncode={result.returncode}")
-        except (OSError, subprocess.SubprocessError) as err:
-            _debug_log(f"uia deploy: reg add FAILED: {err!r}")
-        up = _uia_override_in_regfile(wine_prefix, "user.reg")
-        sp = _uia_override_in_regfile(wine_prefix, "system.reg")
-        _debug_log(
-            f"uia deploy: override present user.reg={up} system.reg={sp} "
-            f"prefix={wine_prefix}"
-        )
-        # Layer 4 (Proton/Steam only, researched best practice): a conditional
-        # user_settings.py in the Proton install dir that injects
-        # WINEDLLOVERRIDES="uiautomationcore=native,builtin" for THIS prefix.
-        # WINEDLLOVERRIDES is the most authoritative override mechanism — it is
-        # read at wine process startup and wins over the registry — and the
-        # Proton `proton` script (line ~2106) APPENDS to a user-supplied
-        # WINEDLLOVERRIDES rather than overwriting it, so the value survives.
-        # The file is conditional Python: it only sets the override when our
-        # proxy is the uiautomationcore.dll in the active prefix, so every
-        # other game using that Proton is unaffected. No launch options needed.
-        _deploy_uia_user_settings(wine_bin, wine_prefix, prefix_env)
+    # No DllOverride is written. The global WH_GETMESSAGE hook DLL
+    # (wine-a11y-hook[32].dll) is loaded into every GUI process in the prefix
+    # by the agent, and it patches the three UIA notification exports of the
+    # builtin uiautomationcore.dll IN MEMORY (overwriting their prologue with
+    # a jump to the bridge's handler) — see uia_patch_apply() in
+    # wine_a11y_hook.c. That intercepts UiaRaiseNotificationEvent /
+    # UiaRaiseAutomationEvent / UiaClientsAreListening and routes them to the
+    # bridge's control ring WITHOUT replacing uiautomationcore.dll and WITHOUT
+    # any DllOverride, so it works in every prefix (Wine, Proton, CrossOver,
+    # Bottles, ...) regardless of how the launcher manages DLL overrides or
+    # whether it wipes them on prefix update. The proxy DLL is still staged
+    # into system32 as a dormant fallback but is never loaded (no override),
+    # so the builtin — patched in-process by the hook — is what runs.
+    _debug_log(
+        "uia deploy: no DllOverride written — the in-process hook patches UIA "
+        "directly (works in every prefix, no override needed)"
+    )
 
 
 def _uia_override_in_regfile(wine_prefix: str, regname: str) -> bool:
@@ -596,7 +562,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.8.0"
+    VERSION = "0.9.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"

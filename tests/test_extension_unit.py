@@ -602,24 +602,24 @@ class UIAOverrideTests(unittest.TestCase):
         self.wb._uia_write_override_to_regfile(self.prefix, "system.reg")
         self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "system.reg"))
 
-    def test_deploy_reasserts_override_even_when_proxy_already_in_place(self):
-        """A proxy DLL already deployed but the override wiped by a Proton
-        prefix update: the deploy must re-assert the override (user.reg +
-        system.reg + reg add), not skip it."""
+    def test_deploy_no_override_written_hook_handles_uia(self):
+        """The deploy stages the proxy DLL but writes NO DllOverride — the
+        in-process hook patches UIA directly (works in every prefix). This is
+        the v0.9 design: no override means no dependency on the launcher's
+        DLL-override handling at all."""
         sys32 = os.path.join(self.prefix, "drive_c", "windows", "system32")
         proxy = os.path.join(sys32, "uiautomationcore.dll")
         with open(proxy, "wb") as fh:
             fh.write(b"wine_bridge_realuia deployed proxy")
-        # Add a system.reg so both reg files exist for the layered write.
         with open(os.path.join(self.prefix, "system.reg"), "w") as fh:
             fh.write('WINE REGISTRY Version 2\n\n[Software\\Wine\\DllOverrides]\n')
-        # wine_bin=/bin/false makes `reg add` fail, but the user.reg/system.reg
-        # direct writes are the persistent backbone and must still land.
         self.wb._deploy_uia_proxy_dlls(self.prefix, wine_bin="/bin/false")
-        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "user.reg"),
-                        "override must be re-asserted in user.reg")
-        self.assertTrue(self.wb._uia_override_in_regfile(self.prefix, "system.reg"),
-                        "override must be re-asserted in system.reg")
+        # The proxy DLL stays staged as a dormant fallback...
+        self.assertTrue(os.path.isfile(proxy))
+        # ...but NO DllOverride is written (the hook patches UIA in-process).
+        self.assertFalse(self.wb._uia_override_in_regfile(self.prefix, "user.reg"),
+                         "no DllOverride should be written — hook handles UIA")
+        self.assertFalse(self.wb._uia_override_in_regfile(self.prefix, "system.reg"))
 
 
 class UIAUserSettingsTests(unittest.TestCase):

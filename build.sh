@@ -113,8 +113,11 @@ BRIDGE_VERSION = "$ver"
 EOF
 
         # 64-bit Windows binaries (x86_64)
+        # The hook DLL now also patches UIA notification exports in-process
+        # (no DllOverride) and mends the Prism RPC stubs, so it links the
+        # same COM/RPC libs the UIA proxy did.
         x86_64-w64-mingw32-gcc "${SYSROOT_64_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
-                "$HOOK_SRC" -shared -o "$HOOK_BIN"
+                "$HOOK_SRC" -shared -o "$HOOK_BIN" -lole32 -loleaut32 -luuid -lrpcrt4
         x86_64-w64-mingw32-gcc "${SYSROOT_64_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
                 "$SAPI_SRC" -shared -o "$SAPI64_BIN" -lole32 -luuid
         x86_64-w64-mingw32-gcc "${SYSROOT_64_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
@@ -137,7 +140,7 @@ EOF
         # WoW64 half of the pair: it hooks and reads 32-bit processes that a
         # 64-bit agent can never reach.
         i686-w64-mingw32-gcc "${SYSROOT_32_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
-                "$HOOK_SRC" -shared -Wl,--kill-at -o "$HOOK32_BIN"
+                "$HOOK_SRC" -shared -Wl,--kill-at -o "$HOOK32_BIN" -lole32 -loleaut32 -luuid -lrpcrt4
         i686-w64-mingw32-gcc "${SYSROOT_32_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
                 "$SAPI_SRC" -shared -Wl,--kill-at -o "$SAPI32_BIN" -lole32 -luuid
         i686-w64-mingw32-gcc "${SYSROOT_32_FLAGS[@]}" -O2 -Wall -Wextra -DUNICODE -D_UNICODE \
