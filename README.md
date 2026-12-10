@@ -284,8 +284,12 @@ always the launcher's doing, never the bridge's.
   Orca, the file shows a `wine_bridge module imported` line and any import
   error. It records which PID was focused, whether environ was readable, the
   derived prefix/loader, each wine command tried in the launch fallback
-  chain, and why any candidate failed. Press **Orca+Shift+B** to hear the
-  log path. Set `ORCA_WINE_BRIDGE_DEBUG=0` to suppress.
+  chain, and why any candidate failed (including the supervisor's exit
+  code). The socket supervisor appends its own trace to the same file —
+  every agent spawn, exec failure (`exec failed wine=...`), and wine/agent
+  crash lands there, together with the agents' stderr that used to go to
+  `/dev/null`. Press **Orca+Shift+B** to hear the log path. Set
+  `ORCA_WINE_BRIDGE_DEBUG=0` to suppress.
 - **The bridge says nothing for a game.** Make sure the *game* window has
   focus (not the launcher's own window) and that `xprop` is installed — the
   watcher keys off `_NET_ACTIVE_WINDOW`. Press **Orca+Shift+B** for a status

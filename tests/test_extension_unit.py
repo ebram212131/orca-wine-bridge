@@ -535,5 +535,77 @@ class DeployLayoutTests(unittest.TestCase):
         self.assertEqual(self._popen_calls, [])
 
 
+class AgentLaunchEnvTests(unittest.TestCase):
+    """repair_agent_launch_env: host-safe env for exec'ing the launcher's wine.
+
+    The captured game environment was assembled inside the Steam Runtime /
+    pressure-vessel container. Launched from the host, a stale XAUTHORITY or
+    a container-only LD_LIBRARY_PATH kills the wine/agent pair before it can
+    answer — the exact "launch no-response" seen with Proton games.
+    """
+
+    def setUp(self):
+        import tempfile
+
+        from wine_bridge.wine_env import repair_agent_launch_env
+
+        self.repair = repair_agent_launch_env
+        self.tmpdir = tempfile.mkdtemp(prefix="winebridge-env-")
+        # Fake Proton layout: <build>/bin/wine, <build>/lib64, <build>/lib
+        self.lib64 = os.path.join(self.tmpdir, "lib64")
+        self.lib = os.path.join(self.tmpdir, "lib")
+        os.makedirs(self.lib64)
+        os.makedirs(self.lib)
+        self.wine_bin = os.path.join(self.tmpdir, "bin", "wine")
+        os.makedirs(os.path.dirname(self.wine_bin))
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_container_and_missing_lib_dirs_are_dropped(self):
+        host_dir = os.path.join(self.tmpdir, "hostlibs")
+        os.makedirs(host_dir)
+        env = {
+            "LD_LIBRARY_PATH": ":".join([
+                "/run/host/usr/lib/x86_64-linux-gnu",
+                "/run/pressure_vessel/glue/64",
+                "/usr/lib/pressure-vessel/overflow",
+                "/nonexistent/libdir",
+                host_dir,
+            ]),
+        }
+        out = self.repair(env, self.wine_bin)
+        parts = out["LD_LIBRARY_PATH"].split(":")
+        self.assertEqual(parts[0], self.lib64)
+        self.assertEqual(parts[1], self.lib)
+        self.assertIn(host_dir, parts)
+        for banned in ("/run/host/usr/lib/x86_64-linux-gnu",
+                       "/run/pressure_vessel/glue/64",
+                       "/usr/lib/pressure-vessel/overflow",
+                       "/nonexistent/libdir"):
+            self.assertNotIn(banned, parts)
+
+    def test_stale_xauthority_is_removed(self):
+        env = {"XAUTHORITY": os.path.join(self.tmpdir, "missing-xauth")}
+        out = self.repair(env, self.wine_bin)
+        self.assertNotIn("XAUTHORITY", out)
+        env = {"XAUTHORITY": self.tmpdir}  # exists
+        out = self.repair(env, self.wine_bin)
+        self.assertEqual(out["XAUTHORITY"], self.tmpdir)
+
+    def test_other_vars_pass_through_untouched(self):
+        env = {"WINEPREFIX": "/pfx", "WINEDEBUG": "+loall", "STEAM_COMPAT_DATA_PATH": "/c"}
+        out = self.repair(env, self.wine_bin)
+        for key, value in env.items():
+            self.assertEqual(out[key], value)
+        # No inherited LD_LIBRARY_PATH: the wine build's own lib dirs are
+        # still added so the loader finds its bundled libraries.
+        self.assertEqual(
+            out["LD_LIBRARY_PATH"].split(":")[:1], [self.lib64]
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

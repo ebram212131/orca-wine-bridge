@@ -300,6 +300,70 @@ def _read_proc_ppid(pid: int) -> int:
 _DEBUG_LOG_PATH: str | None = None
 
 
+def debug_log_path() -> str:
+    """Return (and lazily fix) the path of the bridge debug log.
+
+    The supervisor writes its own trace and the wine/agent stderr here, so
+    one file tells the whole launch story.
+    """
+    global _DEBUG_LOG_PATH
+    if _DEBUG_LOG_PATH is None:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        _DEBUG_LOG_PATH = os.path.join(base, "orca", "wine-bridge.log")
+    return _DEBUG_LOG_PATH
+
+
+def repair_agent_launch_env(env: dict[str, str], wine_bin: str) -> dict[str, str]:
+    """Make ``env`` safe for exec'ing ``wine_bin`` on the host (outside any
+    Steam-Runtime container).
+
+    The environment captured from the focused game was assembled for the
+    pressure-vessel container, not for a host-side exec of the launcher's
+    wine. Three things bite us:
+
+    1. ``XAUTHORITY`` may point into the container namespace; a stale path
+       makes the agent fail to open the X display, and a Windows process
+       that needs user32 (ours hooks events) then never starts.
+    2. ``LD_LIBRARY_PATH`` carries container-only dirs (``/run/host``,
+       pressure-vessel mounts) that do not exist on the host; ld.so skips
+       missing dirs, but the order still shadows the wine build's own
+       libraries with incompatible host/runtime versions.
+    3. The wine build's bundled libs (``files/lib64`` / ``files/lib`` for
+       Proton and friends) are usually found via rpath, but an inherited
+       library path can override them — prepend the build's own dirs.
+    """
+    out = dict(env)
+    xauth = out.get("XAUTHORITY")
+    if xauth and not os.path.exists(xauth):
+        out.pop("XAUTHORITY", None)
+    # Prepend the wine build's bundled lib dirs (Proton: files/lib64).
+    wine_dir = os.path.dirname(os.path.abspath(wine_bin)) if wine_bin else ""
+    build_dir = os.path.dirname(wine_dir) if wine_dir else ""
+    own = [
+        os.path.join(build_dir, "lib64"),
+        os.path.join(build_dir, "lib"),
+    ] if build_dir else []
+    own = [p for p in own if os.path.isdir(p)]
+    lib_dirs = [p for p in (out.get("LD_LIBRARY_PATH") or "").split(":") if p]
+    if not lib_dirs and not own:
+        return out
+    cleaned: list[str] = list(own)
+    for path in lib_dirs:
+        if path.startswith("/run/host/") or path.startswith("/run/pressure_vessel/"):
+            continue
+        if "pressure-vessel" in path or "/steamrt" in path:
+            continue
+        if not os.path.isdir(path):
+            continue
+        if path not in cleaned:
+            cleaned.append(path)
+    if cleaned:
+        out["LD_LIBRARY_PATH"] = ":".join(cleaned)
+    else:
+        out.pop("LD_LIBRARY_PATH", None)
+    return out
+
+
 def _debug_log(msg: str) -> None:
     """Append a line to the bridge log.
 

@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,31 @@
 #define NULL_HOLD_MS 600
 
 static volatile sig_atomic_t g_stop = 0;
+static FILE *g_log = NULL;
+static int g_log_fd = -1;
+
+/* Append a timestamped line to the --log file (if any). Never fatal: a
+ * broken log must not take the supervisor down. */
+static void log_line(const char *fmt, ...) {
+    if (!g_log) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    char stamp[32];
+    strftime(stamp, sizeof(stamp), "%H:%M:%S", &tm);
+    fprintf(g_log, "[%s.%03ld] sock: ", stamp, ts.tv_nsec / 1000000L);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+static void log_errno(const char *what) {
+    log_line("%s failed: %s", what, strerror(errno));
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -229,11 +255,13 @@ static void usage(const char *prog) {
 static void spawn_child(const char *wine_bin, const char *agent_exe) {
     int to_wine[2], from_wine[2];
     if (pipe2(to_wine, O_CLOEXEC) < 0 || pipe2(from_wine, O_CLOEXEC) < 0) {
+        log_errno("pipe2");
         perror("wine-a11y-sock: pipe2");
         return;
     }
     pid_t child = fork();
     if (child < 0) {
+        log_errno("fork");
         perror("wine-a11y-sock: fork");
         close(to_wine[0]); close(to_wine[1]);
         close(from_wine[0]); close(from_wine[1]);
@@ -242,10 +270,16 @@ static void spawn_child(const char *wine_bin, const char *agent_exe) {
     if (child == 0) {
         dup2(to_wine[0], STDIN_FILENO);
         dup2(from_wine[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+        /* Agent stderr goes to the bridge log instead of /dev/null — a
+         * wine/agent crash is otherwise invisible on a real desktop. */
+        if (g_log_fd >= 0) {
+            dup2(g_log_fd, STDERR_FILENO);
+        } else {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
         }
         close(to_wine[0]);
         close(to_wine[1]);
@@ -257,12 +291,18 @@ static void spawn_child(const char *wine_bin, const char *agent_exe) {
             "--stdio",
             NULL,
         };
+        log_line("spawn wine=%s agent=%s", wine_bin, agent_exe);
         execvp(wine_bin, child_argv);
+        /* execvp only returns on failure; the errno explains why. */
+        if (g_log_fd >= 0) {
+            dprintf(g_log_fd, "exec failed wine=%s: %s\n", wine_bin, strerror(errno));
+        }
         _exit(127);
     }
     close(to_wine[0]);
     close(from_wine[1]);
 
+    log_line("child pid=%d wine=%s agent=%s", (int)child, wine_bin, agent_exe);
     Child *c = &g_children[g_nchildren++];
     c->pid = child;
     c->in_fd = to_wine[1];
@@ -279,6 +319,11 @@ static void reap_children(void) {
         if (!c->alive) continue;
         int st = 0;
         if (waitpid(c->pid, &st, WNOHANG) == c->pid) {
+            if (WIFEXITED(st)) {
+                log_line("child pid=%d exited rc=%d", (int)c->pid, WEXITSTATUS(st));
+            } else if (WIFSIGNALED(st)) {
+                log_line("child pid=%d killed by signal %d", (int)c->pid, WTERMSIG(st));
+            }
             c->alive = 0;
             close(c->in_fd);
             close(c->out_fd);
@@ -325,6 +370,7 @@ int main(int argc, char **argv) {
     const char *wine_bin = "wine";
     const char *agent_exe = NULL;
     const char *agent32_exe = NULL;
+    const char *log_path = NULL;
 
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0) {
@@ -335,6 +381,18 @@ int main(int argc, char **argv) {
             agent_exe = argv[++i];
         } else if (strcmp(argv[i], "--agent32") == 0) {
             agent32_exe = argv[++i];
+        } else if (strcmp(argv[i], "--log") == 0) {
+            log_path = argv[++i];
+        }
+    }
+
+    if (log_path) {
+        g_log = fopen(log_path, "a");
+        if (g_log) {
+            g_log_fd = fileno(g_log);
+        } else {
+            fprintf(stderr, "wine-a11y-sock: cannot open log %s: %s\n",
+                    log_path, strerror(errno));
         }
     }
 
@@ -342,6 +400,9 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
+    log_line("supervisor up sock=%s wine=%s agent64=%s agent32=%s",
+             sock_path, wine_bin, agent_exe ? agent_exe : "-",
+             agent32_exe ? agent32_exe : "-");
 
     struct sockaddr_un addr;
     if (strlen(sock_path) >= sizeof(addr.sun_path)) {
@@ -360,11 +421,13 @@ int main(int argc, char **argv) {
     snprintf(lock_path, sizeof(lock_path), "%s.lock", sock_path);
     int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock_fd < 0) {
+        log_errno("open lock");
         perror("wine-a11y-sock: open lock");
         return 1;
     }
     if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
         /* Another instance is already running for this socket path. */
+        log_line("another supervisor holds %s.lock; exiting", sock_path);
         close(lock_fd);
         return 2;
     }
@@ -373,6 +436,7 @@ int main(int argc, char **argv) {
 
     int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listen_fd < 0) {
+        log_errno("socket");
         perror("wine-a11y-sock: socket");
         close(lock_fd);
         return 1;
@@ -386,6 +450,7 @@ int main(int argc, char **argv) {
     int bind_res = bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr));
     umask(old_umask);
     if (bind_res < 0 || listen(listen_fd, 4) < 0) {
+        log_errno("bind/listen");
         perror("wine-a11y-sock: bind/listen");
         close(listen_fd);
         unlink(sock_path);
@@ -397,6 +462,7 @@ int main(int argc, char **argv) {
     if (agent_exe) spawn_child(wine_bin, agent_exe);
     if (agent32_exe) spawn_child(wine_bin, agent32_exe);
     if (g_nchildren == 0) {
+        log_line("no agent could be spawned; exiting");
         fprintf(stderr, "wine-a11y-sock: no agent could be spawned\n");
         close(listen_fd);
         unlink(sock_path);
@@ -505,5 +571,7 @@ int main(int argc, char **argv) {
     unlink(sock_path);
     unlink(lock_path);
     close(lock_fd);
+    log_line("supervisor exiting");
+    if (g_log) fclose(g_log);
     return 0;
 }
