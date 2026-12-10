@@ -124,20 +124,79 @@ def _has_wine_env(env: dict[str, str]) -> bool:
 
 
 def _forward_env(proc_env: dict[str, str]) -> dict[str, str]:
-    """Host environment with the Wine/launcher-relevant vars from ``proc_env`` overlaid.
+    """Full clone of the focused process's environ for launching our agent.
 
-    The supervisor (a native Linux binary) and the deploy commands inherit
-    this, so they run the launcher's wine with that launcher's
-    WINEDLLPATH/WINESERVER and never fall back to the system wine against a
-    foreign prefix. ``LD_PRELOAD`` is deliberately NOT forwarded: it is
-    usually Steam-overlay/anti-cheat glue that must not attach to our
-    supervisor process.
+    The agent must join the *running* wineserver session, so its launch
+    environment has to be the environment that session actually runs under
+    — every variable. Hand-picked whitelists silently omit launcher/runtime
+    variables and the join then fails in ways that are painful to diagnose.
+    A few things are deliberately pruned:
+
+    1. ``LD_PRELOAD`` / ``LD_AUDIT`` — Steam overlay and anti-cheat glue
+       that must not attach to our supervisor or the agent.
+    2. ``WINESERVERSOCKET`` — a raw fd number the wine loader passes to its
+       OWN children so they can inherit the wineserver connection. ntdll
+       validates it with ``fcntl()`` in the new process and dies instantly
+       ("Bad server socket 38 : Bad file descriptor", rc=1) because our
+       supervisor-spawned children have no such fd. ``/proc/<pid>/environ``
+       keeps showing the stale bytes even after the live process unsets the
+       variable, so it has to be dropped here before anything inherits it.
+    3. Wine variables pointing at paths that do not exist on the host
+       (``WINESERVER``/``WINELOADER``/``WINEDLLPATH`` inside a
+       pressure-vessel container): the container's tmpfs is not mounted
+       outside of it, and wine would try to exec a nonexistent wineserver
+       instead of the one sitting next to its own binary.
     """
-    merged = os.environ.copy()
-    for key, value in proc_env.items():
-        if key in _ENV_FORWARD_EXACT or any(key.startswith(p) for p in _ENV_FORWARD_PREFIXES):
-            merged[key] = value
+    merged = dict(proc_env)
+    merged.pop("LD_PRELOAD", None)
+    merged.pop("LD_AUDIT", None)
+    merged.pop("WINESERVERSOCKET", None)
+    for var in ("WINESERVER", "WINELOADER", "WINEDLLPATH"):
+        val = merged.get(var)
+        if not val:
+            continue
+        parts = [p for p in val.split(":") if p]
+        if parts and any(not os.path.exists(p) for p in parts):
+            merged.pop(var)
+    # Host essentials a container-stripped environ may lack: without them
+    # the agent cannot reach the session bus or the display.
+    for key in ("XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS"):
+        if key not in merged and os.environ.get(key):
+            merged[key] = os.environ[key]
     return merged
+
+
+def _map_loader_exe(exe: str) -> str | None:
+    """Map a wine loader exe path to the wine binary that should be exec'd."""
+    name = os.path.basename(exe).lower()
+    if "wine" not in name and "proton" not in name:
+        return None
+    directory = os.path.dirname(exe)
+    for cand in (os.path.join(directory, "wine"),
+                 os.path.join(directory, "wine64")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    if os.path.isfile(exe) and os.access(exe, os.X_OK):
+        return exe
+    return None
+
+
+def _wine_bin_from_proc_exe(pid: int) -> str | None:
+    """The wine loader the focused process actually exec'd, from its exe link.
+
+    Prefer the *running* loader over anything the environment says: it is
+    the binary whose wineserver session we want to join, regardless of what
+    the launcher stripped from the environ. Proton's loaders end in
+    ``-preloader``; the matching wine binary is the sibling ``wine`` (or
+    ``wine64``) in the same directory. A plain ``wine`` exe is returned
+    as-is. Returns None when the link is unreadable or clearly not wine.
+    """
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    return _map_loader_exe(exe)
 
 
 def _resolve_wine_bin(proc_env: dict[str, str]) -> str:
@@ -768,6 +827,15 @@ def inspect_wine_process(pid: int, default_prefix: str = "~/.wine") -> WineProce
                 wine_bin = proton_wine
     display = proc_env.get("DISPLAY") or os.environ.get("DISPLAY")
     wayland_display = proc_env.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    # The exe link is authoritative: whatever binary the focused process
+    # actually exec'd is the build whose wineserver session we join. This
+    # outranks env-based resolution (launchers strip WINELOADER) and the
+    # Proton directory scan (which only guesses the version).
+    exe_bin = _wine_bin_from_proc_exe(pid)
+    if exe_bin:
+        if wine_bin != exe_bin:
+            method = f"{method}+proc-exe"
+        wine_bin = exe_bin
     launch_env = _forward_env(proc_env)
     # Guarantee WINEPREFIX/WINELOADER reach the supervisor even when environ
     # was blocked, so the agent launches into the recovered prefix with the

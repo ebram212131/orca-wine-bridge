@@ -196,14 +196,22 @@ python3 tests/test_builtin_apps_rig.py    # requires wine + xvfb-run
 Every common Wine fork carries, in the focused window's process environment,
 the variables that make *its* wine binary find its prefix, loader, server,
 DLL search path, and runtime libraries — all *inside the launcher's own
-install*, not on the system. The bridge captures that Wine-relevant subset
-from `/proc/<pid>/environ` (and, when the focused process stripped it, from
-its parent-process tree) and forwards it to the supervisor and the deploy
-(`regsvr32` / `reg`) commands, so the agent runs inside **exactly the same
-Wine as the game**. One mechanism covers them all — and because every
-launcher built on top of Wine/Proton necessarily sets the standard Wine
-variables (`WINEPREFIX` at minimum) for its wine binary to function, **any
-future launcher works without changes**:
+install*, not on the system. The bridge clones the **complete**
+`/proc/<pid>/environ` of the focused process (plus ancestors, when the
+focused process stripped its own) and hands it to the supervisor and the
+deploy (`regsvr32` / `reg`) commands, so the agent joins **exactly the same
+Wine session as the game**. Only three things are pruned: `LD_PRELOAD` /
+`LD_AUDIT` (overlay/anti-cheat glue), `WINESERVERSOCKET` (the raw fd number
+the wine loader passes to its *own* children — ntdll validates it with
+`fcntl()` in any other process and dies instantly with
+`Bad server socket 38 : Bad file descriptor`; `/proc/<pid>/environ` keeps
+showing the stale bytes even after the live process unsets it), and Wine
+variables whose paths do not exist on the host (`WINESERVER` /
+`WINELOADER` / `WINEDLLPATH` inside a pressure-vessel container). The wine
+binary itself is taken from the authoritative `/proc/<pid>/exe` link (a
+Proton `wine64-preloader` maps to its sibling `wine`). One mechanism covers
+them all — plain Wine, Proton, UMU, Lutris, Bottles, CrossOver — and any
+future launcher works without changes:
 
 - **Steam / Proton** — `WINEPREFIX`, `WINELOADER`, `WINESERVER`,
   `WINEDLLPATH`, `STEAM_COMPAT_*`.

@@ -75,14 +75,25 @@ behaviour, match that reference.
    the whole bridge — launching agents is never bound to a keypress. Do
    not reintroduce any startup
    preflight or anything else that runs Wine before a Wine window exists.
-8. **Launcher env is forwarded, never reconstructed.** The Wine/launcher-
-   relevant subset of the focused process's environment (WINEPREFIX,
-   WINELOADER, WINESERVER, WINEDLLPATH, STEAM_COMPAT_*, CX_*, BOTTLE*,
-   HEROIC_*, LUTRIS_*, FLATPAK_*, LD_LIBRARY_PATH, PATH, display, locale,
-   plus any WINE_*/STEAM_*/PROTON_*/CX_*/BOTTLE_*/HEROIC_*/LUTRIS_*/
-   FLATPAK_*/DXVK_*/VKD3D_*/GST_*/LC_* prefixed var) is captured in
-   `wine_env.inspect_wine_process` and forwarded to the supervisor and the
-   deploy commands. This single mechanism covers Steam/Proton, Epic (via
+8. **The full game environ is forwarded, never reconstructed or
+   whitelisted.** `wine_env._forward_env` clones EVERY variable of the
+   focused process's environment (plus ancestors) and hands it to the
+   supervisor and the deploy commands — the agent joins the running
+   wineserver session, so its env must be the env that session runs under.
+   Exactly three prunes: `LD_PRELOAD`/`LD_AUDIT` (overlay/anti-cheat glue),
+   `WINESERVERSOCKET` (a raw fd number meaningful only inside the loader's
+   own children; inheriting it makes ntdll die instantly with
+   `Bad server socket <fd> : Bad file descriptor`), and `WINESERVER`/
+   `WINELOADER`/`WINEDLLPATH` values whose paths do not exist on the host
+   (pressure-vessel container paths). The wine binary comes from the
+   authoritative `/proc/<pid>/exe` link first (`_map_loader_exe` maps a
+   Proton `-preloader` to its sibling `wine`), env resolution second. The
+   supervisor prints one `READY` line on stdout when its socket is bound
+   and children are spawned; `_wait_agent_ready` blocks on that single
+   event (or stdout EOF when the supervisor left) — there is NO timed
+   polling loop anywhere in the launch path. Do not reintroduce whitelists,
+   `repair_agent_launch_env` call sites, connect-retry loops, or a fallback
+   to the system wine against Proton prefixes. This single mechanism covers Steam/Proton, Epic (via
    Heroic/Legendary), Heroic, Lutris, Bottles, and CrossOver: the system
    wine cannot target any of their prefixes, and each launcher's wine needs
    its own WINEDLLPATH/WINESERVER. `LD_PRELOAD` is deliberately NOT forwarded

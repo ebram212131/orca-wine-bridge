@@ -607,5 +607,162 @@ class AgentLaunchEnvTests(unittest.TestCase):
         )
 
 
+class UniversalJoinEnvTests(unittest.TestCase):
+    """_forward_env: full game-environ clone for joining the running session.
+
+    The launch environment must be everything the focused process actually
+    runs under — a whitelist silently omits launcher/runtime variables and
+    the join fails in ways that are painful to diagnose. Only the variables
+    that are actively dangerous to inherit are pruned.
+    """
+
+    def test_wineserversocket_fd_var_is_dropped(self):
+        """The wine loader's WINESERVERSOCKET fd must never reach children.
+
+        /proc/<pid>/environ keeps showing the stale bytes of variables the
+        live process already unset. ntdll validates the number with fcntl()
+        in the new process and dies instantly ("Bad server socket 38 : Bad
+        file descriptor") because our supervisor children have no such fd.
+        """
+        from wine_bridge.wine_env import _forward_env
+
+        env = {
+            "WINESERVERSOCKET": "38",
+            "WINEPREFIX": "/pfx",
+            "LD_LIBRARY_PATH": "/real/dir",
+        }
+        out = _forward_env(env)
+        self.assertNotIn("WINESERVERSOCKET", out)
+        self.assertEqual(out["WINEPREFIX"], "/pfx")
+        self.assertEqual(out["LD_LIBRARY_PATH"], "/real/dir")
+
+    def test_ld_preload_and_audit_are_dropped(self):
+        from wine_bridge.wine_env import _forward_env
+
+        env = {"LD_PRELOAD": "/overlay.so", "LD_AUDIT": "/audit.so",
+               "WINEPREFIX": "/pfx"}
+        out = _forward_env(env)
+        self.assertNotIn("LD_PRELOAD", out)
+        self.assertNotIn("LD_AUDIT", out)
+        self.assertIn("WINEPREFIX", out)
+
+    def test_container_only_wine_paths_are_pruned(self):
+        from wine_bridge.wine_env import _forward_env
+
+        real_dir = os.path.dirname(os.path.abspath(__file__))
+        env = {
+            # A container tmpfs path that does not exist on the host.
+            "WINESERVER": "/run/pressure_vessel/glue/wineserver",
+            "WINEDLLPATH": "/run/pressure_vessel/glue/lib/wine",
+            "WINELOADER": "/run/pressure_vessel/glue/bin/wine",
+            "WINEPREFIX": "/pfx",
+        }
+        out = _forward_env(env)
+        for var in ("WINESERVER", "WINEDLLPATH", "WINELOADER"):
+            self.assertNotIn(var, out)
+        self.assertIn("WINEPREFIX", out)
+        # A host-existing path survives.
+        out2 = _forward_env({"WINESERVER": real_dir})
+        self.assertEqual(out2.get("WINESERVER"), real_dir)
+
+    def test_everything_else_is_cloned_verbatim(self):
+        """Full clone: arbitrary launcher vars pass through untouched."""
+        from wine_bridge.wine_env import _forward_env
+
+        env = {
+            "SOME_LAUNCHER_TUNABLE": "42",
+            "PRESSURE_VESSEL_SESSION": "abc",
+            "WINEPREFIX": "/pfx",
+            "STEAM_COMPAT_DATA_PATH": "/compatdata",
+        }
+        out = _forward_env(env)
+        for key, value in env.items():
+            self.assertEqual(out.get(key), value)
+
+
+class ProcExeLoaderTests(unittest.TestCase):
+    """_map_loader_exe: resolve the wine binary from the running exe link."""
+
+    def setUp(self):
+        import shutil
+        import stat
+        import tempfile
+
+        self.tmpdir = tempfile.mkdtemp(prefix="winebridge-exe-")
+        self._shutil = shutil
+
+    def tearDown(self):
+        self._shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _touch(self, name: str) -> str:
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as fh:
+            fh.write(b"#!/bin/sh\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def test_proton_preloader_maps_to_sibling_wine(self):
+        from wine_bridge.wine_env import _map_loader_exe
+
+        self._touch("wine64-preloader")
+        wine = self._touch("wine")
+        exe = os.path.join(self.tmpdir, "wine64-preloader")
+        self.assertEqual(_map_loader_exe(exe), wine)
+
+    def test_plain_wine_exe_is_used_as_is(self):
+        from wine_bridge.wine_env import _map_loader_exe
+
+        wine = self._touch("wine")
+        self.assertEqual(_map_loader_exe(wine), wine)
+
+    def test_non_wine_exe_returns_none(self):
+        from wine_bridge.wine_env import _map_loader_exe
+
+        other = self._touch("sleep")
+        self.assertIsNone(_map_loader_exe(other))
+
+
+class AgentReadyWaitTests(unittest.TestCase):
+    """_wait_agent_ready: event-driven READY handshake, no timed polling."""
+
+    def _ext(self) -> WineBridge:
+        ext = WineBridge.__new__(WineBridge)
+        ext._clients = {}
+        ext._stop_event = __import__("threading").Event()
+        ext._procs = {}
+        return ext
+
+    def test_supervisor_exit_without_ready_fails_fast(self):
+        import io
+        from types import SimpleNamespace
+
+        from wine_bridge.wine_env import sock_for_prefix
+
+        ext = self._ext()
+        info = WineProcessInfo(
+            pid=0, wine_prefix="/tmp/pfx", display=None, wayland_display=None,
+            wine_bin="wine", sock_path=sock_for_prefix("/tmp/pfx"),
+        )
+        proc = SimpleNamespace(stdout=io.BytesIO(b""), poll=lambda: 1)
+        self.assertIsNone(ext._wait_agent_ready(info, proc))
+
+    def test_ready_without_agent_answer_returns_none(self):
+        """READY seen but no agent behind the socket -> not connected."""
+        import io
+        from types import SimpleNamespace
+
+        from wine_bridge.wine_env import sock_for_prefix
+
+        ext = self._ext()
+        prefix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-pfx")
+        info = WineProcessInfo(
+            pid=0, wine_prefix=prefix, display=None, wayland_display=None,
+            wine_bin="wine", sock_path=sock_for_prefix(prefix),
+        )
+        proc = SimpleNamespace(stdout=io.BytesIO(b"READY\n"), poll=lambda: None)
+        self.assertIsNone(ext._wait_agent_ready(info, proc))
+        self.assertEqual(ext._clients, {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

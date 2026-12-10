@@ -470,6 +470,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* One-line READY handshake on stdout: the host launcher blocks on a
+     * single read() instead of running a timed polling loop. EOF on stdout
+     * then unambiguously means this supervisor left. */
+    {
+        ssize_t ready = write(STDOUT_FILENO, "READY\n", 6);
+        (void)ready;
+    }
+
     while (!g_stop) {
         struct pollfd pfds[4];
         nfds_t nfds = 0;

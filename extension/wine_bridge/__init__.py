@@ -45,7 +45,7 @@ from .bridge_version import BRIDGE_VERSION
 from .client import WineBridgeClient
 from .presentation import format_node
 from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
-from .wine_env import _debug_log, debug_log_path, repair_agent_launch_env
+from .wine_env import _debug_log, debug_log_path
 
 log = logging.getLogger(__name__)
 
@@ -913,22 +913,16 @@ class WineBridge(Extension):
                 pass
             client.close()
         if peer_pid and peer_pid > 0:
+            # SIGTERM, then SIGKILL unconditionally — no timed liveness
+            # polling loop; a process killed twice just dies once.
             try:
                 os.kill(peer_pid, signal.SIGTERM)
             except OSError:
                 pass
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(peer_pid, 0)
-                    time.sleep(0.05)
-                except OSError:
-                    break
-            else:
-                try:
-                    os.kill(peer_pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            try:
+                os.kill(peer_pid, signal.SIGKILL)
+            except OSError:
+                pass
         for path in (sock_path, f"{sock_path}.lock"):
             try:
                 if os.path.exists(path):
@@ -1005,13 +999,16 @@ class WineBridge(Extension):
         if not launch or not self.settings.get("launch-agents", default=True):
             return None
 
-        # Build the candidate wine-command chain. The captured WINELOADER is
-        # tried first; if the prefix is a Steam/Proton/UMU one and umu-run is
-        # available, it is the next fallback (umu-run sets up the Steam Runtime
-        # that Proton's wine needs to actually exec from the host — without it
-        # the Proton wine binary often fails to find its libs and exits
-        # silently, which is the most common real-world failure); the system
-        # wine is a last resort for plain ~/.wine prefixes.
+        # Build the candidate wine-command chain. The first candidate is the
+        # binary the focused process actually exec'd (from /proc/<pid>/exe —
+        # see wine_env.inspect_wine_process): joining the RUNNING session
+        # with its own loader and its own full environ is the universal
+        # mechanism — plain Wine, Proton, UMU, Lutris, Bottles and CrossOver
+        # all work the same way because the running session defines every
+        # variable. umu-run is the only meaningful fallback for Steam/Proton
+        # prefixes (it rebuilds the Steam Runtime environment); the system
+        # wine is a last resort for plain prefixes ONLY — running it against
+        # a Proton prefix risks a prefix version bump with zero upside.
         candidates: list[str] = []
         if info.wine_bin and os.path.exists(info.wine_bin):
             candidates.append(info.wine_bin)
@@ -1021,7 +1018,7 @@ class WineBridge(Extension):
         if is_protonish and umu and umu not in candidates:
             candidates.append(umu)
         sys_wine = shutil.which("wine") or "/usr/bin/wine"
-        if sys_wine not in candidates and os.path.exists(sys_wine):
+        if not is_protonish and sys_wine not in candidates and os.path.exists(sys_wine):
             candidates.append(sys_wine)
         if not candidates:
             log.warning("WineBridge: no usable wine binary found for %s", info.wine_prefix)
@@ -1031,7 +1028,7 @@ class WineBridge(Extension):
         proc = self._procs.get(info.wine_prefix)
         if proc is not None and proc.poll() is None:
             # Supervisor already running — try to connect before relaunching.
-            client = self._connect_to_agent(info)
+            client = self._try_connect(info)
             if client is not None:
                 return client
             self._kill_supervisor(info.wine_prefix)
@@ -1045,12 +1042,6 @@ class WineBridge(Extension):
                 env["DISPLAY"] = info.display
             if info.wayland_display:
                 env["WAYLAND_DISPLAY"] = info.wayland_display
-            # The captured environment was assembled for the launcher's own
-            # container (Steam Runtime / pressure-vessel), not for a host
-            # exec of the wine binary — clean it up or the wine/agent pair
-            # dies before it can answer (stale XAUTHORITY, container-only
-            # LD_LIBRARY_PATH entries).
-            env = repair_agent_launch_env(env, wine_cmd)
             agent64 = _NVDA_EXE if os.path.isfile(_NVDA_EXE) else _AGENT_EXE
             sock_cmd = [_SOCK_BIN, "--sock", info.sock_path, "--wine", wine_cmd,
                         "--log", debug_log_path()]
@@ -1059,10 +1050,15 @@ class WineBridge(Extension):
             else:
                 sock_cmd += ["--agent", agent64]
             try:
+                # stdout is the supervisor's one-line READY channel; stderr
+                # goes to the bridge log alongside the supervisor trace and
+                # the wine/agent stderr the supervisor itself dup2's there.
+                log_fh = open(debug_log_path(), "ab")
                 proc = subprocess.Popen(
                     sock_cmd, env=env,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=log_fh,
                 )
+                log_fh.close()
                 self._procs[info.wine_prefix] = proc
                 log.info("WineBridge: launched sock supervisor pid=%s wine=%s on %s",
                          proc.pid, wine_cmd, info.sock_path)
@@ -1071,7 +1067,7 @@ class WineBridge(Extension):
                             wine_cmd, error)
                 _debug_log(f"launch popen-failed wine_cmd={wine_cmd} err={error}")
                 continue
-            client = self._connect_to_agent(info, proc=proc)
+            client = self._wait_agent_ready(info, proc)
             if client is not None:
                 _debug_log(f"launch OK wine_cmd={wine_cmd}")
                 return client
@@ -1089,43 +1085,73 @@ class WineBridge(Extension):
         _debug_log(f"launch exhausted candidates={candidates} prefix={info.wine_prefix}")
         return None
 
-    def _connect_to_agent(self, info: WineProcessInfo, proc: subprocess.Popen | None = None) -> WineBridgeClient | None:
-        """Wait for the supervisor's agent to answer a version-checked ping.
-
-        ``proc`` is the supervisor process: when it exits (both wine/agent
-        children died instantly — exec failure, missing runtime libs), the
-        wait ends right away instead of burning the full timeout window.
-        """
+    def _try_connect(self, info: WineProcessInfo) -> WineBridgeClient | None:
+        """One version-checked connect+ping to an already-bound socket."""
         client = WineBridgeClient(
             sock_path=info.sock_path,
             on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
         )
-        for _ in range(60):
-            if self._stop_event.is_set():
-                client.close()
-                return None
-            if proc is not None and proc.poll() is not None:
-                # The supervisor left before any agent answered: nothing to
-                # wait for any more.
-                _debug_log(
-                    f"connect aborted: supervisor exited rc={proc.returncode}"
-                    f" sock={info.sock_path}"
-                )
-                break
-            if os.path.exists(info.sock_path):
-                try:
-                    client.connect(timeout=0.5)
-                    resp = client.ping_info(timeout=1.0)
-                    if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
-                        self._clients[info.wine_prefix] = client
-                        log.info("WineBridge: connected to agent on %s (version=%s)",
-                                 info.sock_path, BRIDGE_VERSION)
-                        return client
-                    client.close()
-                except OSError:
-                    pass
-            time.sleep(0.15)
+        try:
+            client.connect(timeout=0.5)
+            resp = client.ping_info(timeout=1.0)
+        except OSError:
+            client.close()
+            return None
+        if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+            self._clients[info.wine_prefix] = client
+            return client
         client.close()
+        return None
+
+    def _wait_agent_ready(self, info: WineProcessInfo, proc: subprocess.Popen) -> WineBridgeClient | None:
+        """Event-driven wait for the supervisor to bring an agent up.
+
+        No timed polling loop: the supervisor writes a single ``READY`` line
+        to stdout once its AF_UNIX socket is bound and the wine/agent
+        children are spawned, and stdout hits EOF when the supervisor leaves
+        (children died instantly — exec failure, missing runtime libs). The
+        ``readline()`` below therefore blocks on a kernel event — socket
+        bound or supervisor gone — and nothing else. Once READY is seen, a
+        version-checked ping (the start request) confirms an agent is
+        actually answering; a silent or outdated agent is treated exactly
+        like a dead supervisor and the caller moves to the next candidate.
+        """
+        assert proc.stdout is not None
+        try:
+            line = proc.stdout.readline()
+        except OSError:
+            line = b""
+        if not line or b"READY" not in line:
+            _debug_log(
+                f"connect aborted: supervisor exited rc={proc.poll()}"
+                f" sock={info.sock_path}"
+            )
+            return None
+        client = WineBridgeClient(
+            sock_path=info.sock_path,
+            on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
+        )
+        try:
+            client.connect(timeout=1.0)
+            resp = client.ping_info(timeout=2.0)
+        except OSError:
+            client.close()
+            return None
+        if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+            self._clients[info.wine_prefix] = client
+            log.info("WineBridge: connected to agent on %s (version=%s)",
+                     info.sock_path, BRIDGE_VERSION)
+            return client
+        if resp:
+            log.warning(
+                "WineBridge: running agent on %s is outdated (got=%r expected=%s); killing",
+                info.sock_path,
+                resp.get("version"),
+                BRIDGE_VERSION,
+            )
+            self._kill_outdated_bridge(info.sock_path, client, client.peer_pid())
+        else:
+            client.close()
         return None
 
     def _kill_supervisor(self, prefix: str) -> None:
