@@ -622,6 +622,102 @@ class UIAOverrideTests(unittest.TestCase):
                         "override must be re-asserted in system.reg")
 
 
+class UIAUserSettingsTests(unittest.TestCase):
+    """The conditional user_settings.py in the Proton install dir injects
+    WINEDLLOVERRIDES for our proxy WITHOUT launch options — the researched
+    best practice (Proton appends to a user WINEDLLOVERRIDES, never overwrites)."""
+
+    def setUp(self):
+        import tempfile
+        import wine_bridge
+        self.wb = wine_bridge
+        self.tmp = tempfile.mkdtemp(prefix="uia-usettings-")
+        # A fake Proton install: <tmp>/Proton 9/files/bin/wine64
+        self.proton = os.path.join(self.tmp, "Proton 9")
+        self.bindir = os.path.join(self.proton, "files", "bin")
+        os.makedirs(self.bindir, exist_ok=True)
+        self.wine_bin = os.path.join(self.bindir, "wine64")
+        with open(self.wine_bin, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        # A prefix whose system32 has our proxy marker.
+        self.cdp = os.path.join(self.tmp, "compatdata", "123")
+        self.pfx = os.path.join(self.cdp, "pfx")
+        sys32 = os.path.join(self.pfx, "drive_c", "windows", "system32")
+        os.makedirs(sys32, exist_ok=True)
+        with open(os.path.join(sys32, "uiautomationcore.dll"), "wb") as fh:
+            fh.write(b"wine_bridge_realuia proxy payload")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_proton_install_dir_from_wine_bin(self):
+        self.assertEqual(self.wb._proton_install_dir(self.wine_bin, None), self.proton)
+
+    def test_proton_install_dir_none_for_plain_wine(self):
+        self.assertIsNone(self.wb._proton_install_dir("/usr/bin/wine64", None))
+        self.assertIsNone(self.wb._proton_install_dir("", None))
+
+    def test_proton_install_dir_from_steam_compat_tool_paths(self):
+        d = self.wb._proton_install_dir("/usr/bin/wine64",
+                                        {"STEAM_COMPAT_TOOL_PATHS": self.proton})
+        self.assertEqual(d, self.proton)
+
+    def test_writes_conditional_user_settings(self):
+        self.wb._deploy_uia_user_settings(self.wine_bin, self.pfx, {})
+        us = os.path.join(self.proton, "user_settings.py")
+        self.assertTrue(os.path.isfile(us))
+        text = open(us).read()
+        self.assertIn(self.wb._UIA_USER_SETTINGS_MARKER, text)
+        self.assertIn("WINEDLLOVERRIDES", text)
+        self.assertIn("uiautomationcore=native,builtin", text)
+        # Conditional on the proxy being present.
+        self.assertIn("wine_bridge_realuia", text)
+
+    def test_user_settings_is_valid_python_and_conditional(self):
+        self.wb._deploy_uia_user_settings(self.wine_bin, self.pfx, {})
+        us = os.path.join(self.proton, "user_settings.py")
+        # Must import cleanly (no syntax errors).
+        import importlib.util as u
+        spec = u.spec_from_file_location("owb_us_test", us)
+        mod = u.module_from_spec(spec)
+        # Without STEAM_COMPAT_DATA_PATH set, the dict must stay empty
+        # (no override leaks to other games).
+        import os as _os
+        old = _os.environ.pop("STEAM_COMPAT_DATA_PATH", None)
+        try:
+            spec.loader.exec_module(mod)
+            self.assertEqual(mod.user_settings, {})
+            # With STEAM_COMPAT_DATA_PATH pointing at our compatdata (whose
+            # pfx holds the proxy), the override MUST appear.
+            _os.environ["STEAM_COMPAT_DATA_PATH"] = self.cdp
+            spec = u.spec_from_file_location("owb_us_test2", us)
+            mod = u.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertIn("uiautomationcore=native,builtin",
+                          mod.user_settings.get("WINEDLLOVERRIDES", ""))
+        finally:
+            if old is not None:
+                _os.environ["STEAM_COMPAT_DATA_PATH"] = old
+            else:
+                _os.environ.pop("STEAM_COMPAT_DATA_PATH", None)
+
+    def test_existing_user_settings_backed_up_and_merged(self):
+        us = os.path.join(self.proton, "user_settings.py")
+        with open(us, "w") as fh:
+            fh.write('user_settings = {"PROTON_LOG": "1"}\n')
+        self.wb._deploy_uia_user_settings(self.wine_bin, self.pfx, {})
+        # Backup created.
+        self.assertTrue(os.path.isfile(os.path.join(self.proton, "user_settings.user.bak.py")))
+        # Our file replaces it (with the marker), but merges the backup in at runtime.
+        self.assertIn(self.wb._UIA_USER_SETTINGS_MARKER, open(us).read())
+
+    def test_no_user_settings_for_plain_wine(self):
+        # Plain Wine install (no Proton root) -> no user_settings.py written.
+        self.wb._deploy_uia_user_settings("/usr/bin/wine64", self.pfx, {})
+        self.assertFalse(os.path.isfile(os.path.join("/usr", "user_settings.py")))
+
+
 class AgentLaunchEnvTests(unittest.TestCase):
     """repair_agent_launch_env: host-safe env for exec'ing the launcher's wine.
 

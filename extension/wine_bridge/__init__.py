@@ -287,6 +287,17 @@ def _deploy_uia_proxy_dlls(
             f"uia deploy: override present user.reg={up} system.reg={sp} "
             f"prefix={wine_prefix}"
         )
+        # Layer 4 (Proton/Steam only, researched best practice): a conditional
+        # user_settings.py in the Proton install dir that injects
+        # WINEDLLOVERRIDES="uiautomationcore=native,builtin" for THIS prefix.
+        # WINEDLLOVERRIDES is the most authoritative override mechanism — it is
+        # read at wine process startup and wins over the registry — and the
+        # Proton `proton` script (line ~2106) APPENDS to a user-supplied
+        # WINEDLLOVERRIDES rather than overwriting it, so the value survives.
+        # The file is conditional Python: it only sets the override when our
+        # proxy is the uiautomationcore.dll in the active prefix, so every
+        # other game using that Proton is unaffected. No launch options needed.
+        _deploy_uia_user_settings(wine_bin, wine_prefix, prefix_env)
 
 
 def _uia_override_in_regfile(wine_prefix: str, regname: str) -> bool:
@@ -347,6 +358,121 @@ def _uia_write_override_to_regfile(wine_prefix: str, regname: str) -> None:
         _debug_log(f"uia deploy: wrote override to {regname}")
     except OSError as err:
         _debug_log(f"uia deploy: {regname} write FAILED: {err!r}")
+
+
+# The conditional user_settings.py written into the Proton install dir. It is
+# plain Python that Proton imports at launch (proton script line ~1751). It
+# sets WINEDLLOVERRIDES="uiautomationcore=native,builtin" ONLY when our proxy
+# is the uiautomationcore.dll in the active prefix (STEAM_COMPAT_DATA_PATH/pfx),
+# so every other game using that Proton install is unaffected. Proton APPENDS
+# to a user-supplied WINEDLLOVERRIDES (proton script line ~2106), so the value
+# survives alongside Proton's own overrides. A pre-existing user_settings.py
+# is backed up to user_settings.user.bak.py and merged, never destroyed.
+_UIA_USER_SETTINGS_MARKER = "# orca-wine-bridge-managed user_settings.py"
+_UIA_USER_SETTINGS_BODY = '''# orca-wine-bridge-managed user_settings.py
+# Auto-written by the Orca Wine Bridge to load the UIA notification proxy.
+# Conditional: sets WINEDLLOVERRIDES="uiautomationcore=native,builtin" ONLY
+# when the bridge's proxy IS the uiautomationcore.dll in THIS game's prefix
+# (STEAM_COMPAT_DATA_PATH/pfx/...), so other games using this Proton are
+# unaffected. Proton appends its own WINEDLLOVERRIDES after this one.
+# Safe to delete; the bridge rewrites it on next focus. A pre-existing
+# user_settings.py is preserved as user_settings.user.bak.py and merged.
+import os as _os
+
+def _owb_uia_needed():
+    cdp = _os.environ.get("STEAM_COMPAT_DATA_PATH")
+    if not cdp:
+        return False
+    for sub in ("pfx/drive_c/windows/system32/uiautomationcore.dll",
+                "drive_c/windows/system32/uiautomationcore.dll"):
+        p = _os.path.join(cdp, sub)
+        try:
+            with open(p, "rb") as f:
+                if b"wine_bridge_realuia" in f.read(65536):
+                    return True
+        except OSError:
+            continue
+    return False
+
+user_settings = {}
+# Merge a pre-existing user-written user_settings.py (backed up) if present.
+try:
+    import importlib.util as _u
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    _bk = _os.path.join(_here, "user_settings.user.bak.py")
+    if _os.path.isfile(_bk):
+        _spec = _u.spec_from_file_location("_owb_user_backup", _bk)
+        _mod = _u.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        user_settings = dict(getattr(_mod, "user_settings", {}))
+except Exception:
+    pass
+
+if _owb_uia_needed():
+    _owb = "uiautomationcore=native,builtin"
+    _existing = user_settings.get("WINEDLLOVERRIDES") or _os.environ.get("WINEDLLOVERRIDES", "")
+    user_settings["WINEDLLOVERRIDES"] = (_owb + ";" + _existing) if _existing else _owb
+'''
+
+
+def _proton_install_dir(wine_bin: str, prefix_env: dict[str, str] | None) -> str | None:
+    """Return the Proton install root for a wine binary, or None if not Proton.
+
+    Proton lays its wine out as ``<proton>/files/bin/wine[64]`` (and older
+    builds as ``<proton>/dist/bin/wine[64]``), so the install root is two
+    directories above the bin dir. STEAM_COMPAT_TOOL_PATHS (a colon list
+    Steam/UMU set) is also accepted. Returns None for a plain Wine install,
+    so the user_settings layer only activates for Proton/UMU prefixes.
+    """
+    for tp in ((prefix_env or {}).get("STEAM_COMPAT_TOOL_PATHS", "")).split(":"):
+        tp = tp.strip()
+        if tp and os.path.isdir(tp):
+            return tp
+    if not wine_bin:
+        return None
+    bin_dir = os.path.dirname(wine_bin)
+    # files/bin or dist/bin -> up two levels to the Proton root.
+    parent = os.path.dirname(bin_dir)
+    proton_root = os.path.dirname(parent)
+    # Confirm it really is a Proton install (has files/ or dist/ + version).
+    if os.path.basename(parent) in ("files", "dist") and os.path.isdir(proton_root):
+        return proton_root
+    return None
+
+
+def _deploy_uia_user_settings(
+    wine_bin: str, wine_prefix: str, prefix_env: dict[str, str] | None
+) -> None:
+    """Write the conditional user_settings.py into the Proton install dir.
+
+    Only activates for Proton/UMU prefixes (a Proton install root is found).
+    The file is conditional Python (see _UIA_USER_SETTINGS_BODY): it injects
+    WINEDLLOVERRIDES only when our proxy is in the active prefix, so other
+    games are unaffected. A pre-existing user_settings.py is backed up to
+    user_settings.user.bak.py (once) and merged, never destroyed.
+    """
+    proton_dir = _proton_install_dir(wine_bin, prefix_env)
+    if not proton_dir:
+        _debug_log("uia deploy: user_settings skipped (not a Proton install)")
+        return
+    target = os.path.join(proton_dir, "user_settings.py")
+    backup = os.path.join(proton_dir, "user_settings.user.bak.py")
+    try:
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(256)
+            if _UIA_USER_SETTINGS_MARKER not in head:
+                # The user has their own user_settings.py — back it up once
+                # (keep the first backup, so repeated deploys don't clobber
+                # the original) and let our file merge it back in.
+                if not os.path.isfile(backup):
+                    shutil.copy2(target, backup)
+                _debug_log("uia deploy: backed up existing user_settings.py")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(_UIA_USER_SETTINGS_BODY)
+        _debug_log(f"uia deploy: wrote user_settings.py to {proton_dir}")
+    except OSError as err:
+        _debug_log(f"uia deploy: user_settings write FAILED: {err!r}")
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -470,7 +596,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.7.7"
+    VERSION = "0.8.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
