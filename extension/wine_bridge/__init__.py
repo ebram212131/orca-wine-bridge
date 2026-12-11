@@ -46,6 +46,7 @@ from .client import WineBridgeClient
 from .presentation import format_node
 from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
 from .wine_env import _debug_log, debug_log_path, repair_agent_launch_env
+from . import window_db, agent_state
 
 log = logging.getLogger(__name__)
 
@@ -561,6 +562,32 @@ def _get_x11_active_window_info() -> tuple[str | None, int, str]:
     return (wid, pid, wm_class)
 
 
+def _get_x11_window_title(wid: str | None) -> str:
+    """Return the _NET_WM_NAME (UTF-8) of an X11 window, or ''.
+
+    Captured the moment an agent is first deployed in a prefix so the
+    window-db can record which window triggered the install — the Agent
+    Manager then labels the agent with that title (or a user-chosen name).
+    """
+    if not wid or not shutil.which("xprop"):
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-id", wid, "-notype", "_NET_WM_NAME"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        ).decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if "=" not in out:
+        return ""
+    val = out.split("=", 1)[1].strip()
+    # xprop prints the value as a quoted string with escapes; strip the quotes.
+    if val.startswith('"'):
+        val = val.split('"', 2)[1] if val.count('"') >= 2 else val[1:]
+    return val
+
+
 def _is_x11_wine_window(pid: int, wm_class: str) -> bool:
     if pid > 0 and is_wine_process(pid, wm_class):
         return True
@@ -643,7 +670,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.9.0"
+    VERSION = "0.10.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -726,12 +753,21 @@ class WineBridge(Extension):
     def _get_commands(self) -> list[Command]:
         return [
             KeyboardCommand(
+                "open_agent_manager",
+                self.open_agent_manager,
+                self.GROUP_LABEL,
+                "Opens the Agent Manager window: lists every running bridge agent, "
+                "rename the single selected one, or close selected / all agents",
+                desktop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+            ),
+            KeyboardCommand(
                 "toggle_wine_bridge",
                 self.toggle_bridge,
                 self.GROUP_LABEL,
                 "Starts the bridge agent inside the focused Wine prefix on demand, or stops the bridge when it is already connected or no Wine window is focused",
-                desktop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
-                laptop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                desktop_keybinding=keybindings.KeyBinding("t", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("t", keybindings.ORCA_SHIFT_MODIFIER_MASK),
             ),
             KeyboardCommand(
                 "report_wine_bridge_status",
@@ -751,8 +787,43 @@ class WineBridge(Extension):
             ),
         ]
 
+    def open_agent_manager(self) -> bool:
+        """Orca+Shift+W: open the Agent Manager window.
+
+        Launches ``agent_manager.py`` as a separate GTK subprocess (the Orca
+        extension API has no general GUI of its own). The manager reads the
+        running-agents snapshot (``agents.json``) the extension keeps current,
+        lists every running agent with a check box, and lets the user rename
+        the single selected one (persisted to ``window-db.json``) or close
+        selected / all agents (a ``quit`` sent to each supervisor socket, which
+        the supervisor fans to its agent(s); the agent stops itself).
+        """
+        # Refresh the snapshot right now so the manager sees the latest state.
+        self._write_agent_state()
+        manager = os.path.join(os.path.dirname(__file__), "agent_manager.py")
+        if not os.path.isfile(manager):
+            self.controller.present_message_internal("Agent Manager script not found.")
+            return True
+        try:
+            env = os.environ.copy()
+            # Make sure the extension dir is importable for window_db/agent_state.
+            ext_dir = os.path.dirname(__file__)
+            env["PYTHONPATH"] = ext_dir + os.pathsep + env.get("PYTHONPATH", "")
+            subprocess.Popen(
+                ["python3", manager],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            self.controller.present_message_internal("Agent Manager opened.")
+        except OSError as err:
+            _debug_log(f"open_agent_manager FAILED: {err!r}")
+            self.controller.present_message_internal("Could not open the Agent Manager.")
+        return True
+
     def toggle_bridge(self) -> bool:
-        """Orca+Shift+W: simply toggle the whole bridge on and off.
+        """Orca+Shift+T: simply toggle the whole bridge on and off.
 
         Launching agents is never done here: the watcher only launches an
         agent when a Wine window is focused, so launching always happens
@@ -937,6 +1008,10 @@ class WineBridge(Extension):
         self._active_prefix = None
         self._active_linux_pid = 0
         self._last_focus_node = None
+        try:
+            agent_state.clear()
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
         self._last_wid = None
         log.info("WineBridge: watcher stopped")
 
@@ -1129,10 +1204,56 @@ class WineBridge(Extension):
                         env=dict(os.environ),
                     )
                 if info is not None:
+                    # Record the window that triggered this agent install into
+                    # the persistent window-db (title + launcher), so the Agent
+                    # Manager can label it and the user can rename it. The
+                    # default wine prefix is also seeded here on first use.
+                    title = _get_x11_window_title(wid) if source == "x11" and wid else wm_class
+                    try:
+                        window_db.set_default_wine_prefix(
+                            os.environ.get("WINEPREFIX")
+                            or os.path.expanduser(str(self.settings.get(
+                                "default-wine-prefix", default="~/.wine")))
+                        )
+                        window_db.record_prefix(
+                            info.wine_prefix, window_name=title, launcher=info.launcher
+                        )
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        _debug_log(f"window-db record FAILED: {exc!r}")
                     self._activate_wine_prefix(info)
             elif pid > 0 or wm_class:
                 self._active_prefix = None
                 self._last_focus_node = None
+
+    def _write_agent_state(self) -> None:
+        """Snapshot the running agents to agents.json for the Agent Manager.
+
+        The manager runs as a separate GTK subprocess and cannot read the
+        extension's in-memory state, so every connect/disconnect rewrites this
+        file: one entry per connected supervisor, with the prefix, friendly
+        name (from window-db), socket path (so the manager can send ``quit``
+        directly), supervisor PID, and launcher.
+        """
+        entries: list[dict] = []
+        for prefix, client in self._clients.items():
+            if not client.connected:
+                continue
+            rec = window_db.get_record(prefix)
+            name = (rec.friendly_name if rec else "") or os.path.basename(prefix) or prefix
+            proc = self._procs.get(prefix)
+            info = self._active_infos.get(prefix)
+            entries.append({
+                "prefix": prefix,
+                "friendly_name": name,
+                "socket_path": client.sock_path,
+                "supervisor_pid": proc.pid if proc is not None else 0,
+                "launcher": info.launcher if info else "",
+                "connected": True,
+            })
+        try:
+            agent_state.write_agents(entries)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            _debug_log(f"agent_state write FAILED: {exc!r}")
 
     def _activate_wine_prefix(self, info: WineProcessInfo) -> None:
         # NOTE: _active_prefix is set only AFTER a client connects, so a failed
@@ -1148,6 +1269,7 @@ class WineBridge(Extension):
         client = self._ensure_client(info, launch=True)
         if client is None:
             _debug_log(f"activate FAILED no client for prefix={info.wine_prefix}")
+            self._write_agent_state()
             return
         self._active_prefix = info.wine_prefix
         self._active_linux_pid = info.pid
@@ -1252,6 +1374,7 @@ class WineBridge(Extension):
                         BRIDGE_VERSION,
                         peer_pid,
                     )
+                    self._write_agent_state()
                     return probe_client
                 if launch:
                     log.warning(
@@ -1370,6 +1493,7 @@ class WineBridge(Extension):
             return None
         if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
             self._clients[info.wine_prefix] = client
+            self._write_agent_state()
             return client
         client.close()
         return None
@@ -1425,6 +1549,7 @@ class WineBridge(Extension):
                 log.info("WineBridge: connected to agent on %s (version=%s)",
                          info.sock_path, BRIDGE_VERSION)
                 _debug_log(f"launch OK (reader) prefix={info.wine_prefix}")
+                self._write_agent_state()
                 return
             if resp:
                 log.warning(

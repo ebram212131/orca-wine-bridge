@@ -199,7 +199,7 @@ class ExtensionTests(unittest.TestCase):
         names = [cmd.get_name() for cmd in commands]
         self.assertEqual(
             names,
-            ["toggle_wine_bridge", "report_wine_bridge_status", "refresh_wine_focus"],
+            ["open_agent_manager", "toggle_wine_bridge", "report_wine_bridge_status", "refresh_wine_focus"],
         )
         for cmd in commands:
             self.assertEqual(cmd.get_group_label(), "Wine Bridge")
