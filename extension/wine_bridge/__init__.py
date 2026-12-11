@@ -662,7 +662,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.11.2"
+    VERSION = "0.11.3"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -1462,6 +1462,27 @@ class WineBridge(Extension):
             )
             _debug_log(f"launch service-state={service_state} prefix={info.wine_prefix}")
             return None
+        # The service is registered in the registry, but services.exe only
+        # starts auto-start services at wineserver BOOT. If the service was
+        # installed in a PREVIOUS session (and the prefix was restarted), it
+        # is already running and the flag file will appear momentarily. If it
+        # was installed in THIS session (after boot), it is registered but
+        # NOT running — the supervisor would wait forever for a flag that
+        # never comes. Try to start it manually with `net start`; if the
+        # service is already running, net start is a no-op.
+        svc_flag = _svc_flag_path(info.wine_prefix)
+        if not os.path.exists(svc_flag):
+            _debug_log(f"launch: service registered but flag absent — starting service manually")
+            try:
+                subprocess.run(
+                    [candidates[0], "net", "start", "OrcaWineBridge"],
+                    env=service_env,
+                    capture_output=True,
+                    timeout=15,
+                )
+                _debug_log(f"launch: net start OrcaWineBridge issued")
+            except (OSError, subprocess.SubprocessError) as err:
+                _debug_log(f"launch: net start FAILED: {err!r}")
         client = self._launch_supervisor(info, candidates[0], service_env)
         if client is not None:
             return client
