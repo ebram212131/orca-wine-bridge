@@ -5,16 +5,17 @@ Two layers are covered without Wine:
 * Extension logic (``_service_registered`` / ``_ensure_service`` /
   ``_close_prefix`` / ``_launch_supervisor``) — registry-file parsing,
   install command construction, the one-time prefix shutdown, and the
-  service-only supervisor launch (the supervisor never spawns anything),
-  all against stub Orca/gi modules.
-* The Linux supervisor's service-only mode: a fake agent links in with
-  the ``AGENT`` handshake, receives requests and streams events; the
-  supervisor dies with the service agent; and when no service agent has
-  linked yet the supervisor waits EVENT-DRIVEN with no deadline (the
-  service may not have started when the supervisor comes up) — only a
-  client leaving, an agent leaving, or a signal ends it. There is NO
-  spawn fallback: the OrcaWineBridge Windows service is the bridge's one
-  and only starter (the BlindGameTalk contract).
+  supervisor launch (which passes the service flag path, the wine command
+  and the staged agent paths so the supervisor can spawn the agents as
+  stdio pipe children), all against stub Orca/gi modules.
+* The Linux supervisor's service-flag mode: the OrcaWineBridge service
+  announces itself by creating its flag file inside the prefix — that flag
+  IS the service's message; the supervisor spawns the agents itself over
+  stdio pipes (the v0.9 transport, exercised here through a fake wine
+  launcher), the AF_UNIX socket stays Linux-side only, and the supervisor
+  dies with the service flag. When no flag has appeared yet the supervisor
+  waits EVENT-DRIVEN with no deadline — only a client leaving, all
+  children dying, the flag disappearing, or a signal ends it.
 
 Runs anywhere Python 3 runs — no Wine, no X11, no desktop.
 """
@@ -302,18 +303,26 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         try:
             result = self.ext._ensure_client(info, launch=True)
             self.assertIsNone(result)
-            # The service is the one and only starter: exactly ONE listen-only
-            # supervisor launch — no spawn fallback, no per-candidate retries.
-            # The supervisor gets no wine, no agent paths, nothing to spawn.
+            # The service is the one and only starter: exactly ONE
+            # supervisor launch — no spawn fallback, no per-candidate
+            # retries. The launch carries the service's flag path, the wine
+            # command and the staged agent path so the supervisor can spawn
+            # the stdio pipe children the moment the flag appears.
             sup = self._supervisor_popens()
             self.assertEqual(len(sup), 1, f"popens: {self.popens}")
             self.assertIn("--sock", sup[0])
             self.assertIn(info.sock_path, sup[0])
-            self.assertTrue(all(flag not in sup[0] for flag in
-                                ("--no-spawn", "--wine", "--agent", "--agent32")),
-                            f"supervisor still carries spawn plumbing: {sup[0]}")
+            self.assertIn("C:\\windows\\system32\\wine-a11y-bridge.exe", sup[0])
+            self.assertIn("--svc-flag", sup[0])
+            self.assertIn(wine_bridge._svc_flag_path(self.prefix), sup[0])
+            self.assertIn("--wine", sup[0])
+            # The launch uses the first candidate — the recovered wine_bin.
+            self.assertEqual(sup[0][sup[0].index("--wine") + 1], info.wine_bin)
+            self.assertIn("--agent", sup[0])
+            # Only the 64-bit agent is staged in this rig — no --agent32.
+            self.assertNotIn("--agent32", sup[0])
             # No manual start anywhere: services.exe auto-starts the service
-            # at wineserver boot (Start=2), and the event-driven link absorbs
+            # at wineserver boot (Start=2), and the event-driven wait absorbs
             # whatever boot timing it chooses. The launch still carries the
             # diag mirror path so the wait is diagnosable from one log.
             self.assertEqual(self._runs_with("--service-start"), [],
@@ -343,57 +352,87 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
 
 
 class ServiceSockE2ETests(unittest.TestCase):
-    """The supervisor's service-only mode, against fake agent links.
+    """The supervisor's service-flag mode, against a fake wine launcher.
 
-    The supervisor never spawns anything: fake agents link in over the
-    AF_UNIX socket with the ``AGENT`` handshake — exactly what the
-    OrcaWineBridge Windows service children do inside the prefix.
+    The supervisor spawns the agents itself as stdio pipe children
+    (``wine <agent>.exe --stdio`` — the v0.9 transport) the moment the
+    OrcaWineBridge service's announcement flag appears inside the prefix;
+    the AF_UNIX socket only ever carries Orca extension clients.
     """
 
     proc = None
     tmpdir = None
     sock_path = None
     log_path = None
+    flag_path = None
+    wine_cmd = None
 
-    FAKE_AGENT = textwrap.dedent(
-        """
-        import json, socket, sys
+    FAKE_AGENT_STDIO = """
+import json, sys
 
-        sock_path, role = sys.argv[1], sys.argv[2]
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(sock_path)
-        s.sendall(("AGENT %s fake-1.0\\n" % role).encode())
-        buf = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\\n" in buf:
-                line, buf = buf.split(b"\\n", 1)
-                if not line.strip():
-                    continue
-                msg = json.loads(line)
-                if msg.get("cmd") == "ping":
-                    s.sendall((json.dumps({"id": msg["id"], "ok": True, "version": "fake-" + role}) + "\\n").encode())
-                elif msg.get("cmd") == "die":
-                    sys.exit(0)
-                else:
-                    s.sendall((json.dumps({"type": "event", "event": "focus", "src": role}) + "\\n").encode())
-        """
-    )
+role = "32" if "bridge32" in (sys.argv[1] if len(sys.argv) > 1 else "") else "64"
+inp = sys.stdin.buffer
+out = sys.stdout.buffer
+buf = b""
 
-    def _start(self, extra_args):
+def send(obj):
+    out.write((json.dumps(obj) + "\\n").encode())
+    out.flush()
+
+while True:
+    chunk = inp.read1(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\\n" in buf:
+        line, buf = buf.split(b"\\n", 1)
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        if msg.get("cmd") == "ping":
+            send({"id": msg["id"], "ok": True, "version": "fake-" + role})
+        elif msg.get("cmd") == "die":
+            sys.exit(0)
+        else:
+            send({"type": "event", "event": "focus", "src": role})
+"""
+
+    FAKE_WINE = """
+#!/usr/bin/env python3
+import os, sys
+agent = os.environ["FAKE_AGENT_SCRIPT"]
+os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 1 else ""])
+"""
+
+    def _write(self, path, body, executable=False):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body.lstrip("\n"))
+        if executable:
+            import stat as _stat
+            os.chmod(path, os.stat(path).st_mode | _stat.S_IEXEC)
+
+    def _start(self, with_flag=False):
         if not os.path.exists(SOCK_BIN):
             raise unittest.SkipTest("wine-a11y-sock not built")
+        import stat as _stat
+
         self.tmpdir = tempfile.mkdtemp(prefix="svc-e2e-")
-        agent = os.path.join(self.tmpdir, "fake_agent.py")
-        with open(agent, "w") as fh:
-            fh.write(self.FAKE_AGENT)
+        agent_script = os.path.join(self.tmpdir, "fake_agent_stdio.py")
+        self.wine_cmd = os.path.join(self.tmpdir, "fake_wine.py")
+        self._write(agent_script, self.FAKE_AGENT_STDIO)
+        self._write(self.wine_cmd, self.FAKE_WINE, executable=True)
         self.sock_path = os.path.join(self.tmpdir, "test.sock")
         self.log_path = os.path.join(self.tmpdir, "sup.log")
-        cmd = [SOCK_BIN, "--sock", self.sock_path, "--log", self.log_path] + extra_args
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.flag_path = os.path.join(self.tmpdir, "orca-bridge-svc.flag")
+        if with_flag:
+            self._write(self.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
+        cmd = [SOCK_BIN, "--sock", self.sock_path, "--log", self.log_path,
+               "--svc-flag", self.flag_path, "--wine", self.wine_cmd,
+               "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, FAKE_AGENT_SCRIPT=agent_script),
+        )
         deadline = time.time() + 5
         while time.time() < deadline and not os.path.exists(self.sock_path):
             time.sleep(0.05)
@@ -421,61 +460,65 @@ class ServiceSockE2ETests(unittest.TestCase):
             time.sleep(0.05)
         return None
 
-    def test_agent_link_handshake_routing_and_exit(self):
-        self._start([])
-        # A fake service agent links in first (like the real one does).
-        ag = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        ag.settimeout(3.0)
-        ag.connect(self.sock_path)
-        ag.sendall(b"AGENT 64 fake-1.0\n")
-        # READY is emitted the moment the service agent links in.
+    def test_flag_present_spawns_children_and_routes(self):
+        import socket as _socket
+
+        self._start(with_flag=True)
+        # The service flag is already there (services.exe auto-started the
+        # service long before): the agents spawn on the first loop round and
+        # READY follows immediately.
         ready = self.proc.stdout.readline()
         self.assertIn(b"READY", ready)
+        with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+            log = fh.read()
+        self.assertIn("service flag seen", log)
+        self.assertIn("spawn wine=", log)
         # The Orca client connects afterwards and gets its requests routed
-        # to the linked service agent, whose events/responses come back.
-        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # to the spawned child over the stdio pipes, whose answers come back.
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         cli.settimeout(3.0)
         cli.connect(self.sock_path)
         cli.sendall(b'{"id":7,"cmd":"ping"}\n')
-        req = ag.recv(4096)
-        self.assertIn(b"ping", req)
-        ag.sendall(b'{"id":7,"ok":true,"version":"fake-64"}\n')
-        resp = cli.recv(4096)
-        self.assertIn(b'"id":7', resp)
-        ag.sendall(b'{"type":"event","event":"focus","src":"64"}\n')
-        ev = cli.recv(4096)
-        self.assertIn(b'"event"', ev)
-        # The service agent leaving means the prefix is closing: the
-        # supervisor must exit on its own, without a client disconnect.
-        ag.close()
+        end = time.time() + 3
+        resp = b""
+        while time.time() < end and b'"id":7' not in resp:
+            try:
+                resp += cli.recv(4096)
+            except OSError:
+                break
+        self.assertIn(b'"ok"', resp, f"child never answered: {resp!r}")
+        # The child dying ("die" cmd = wineserver killed the prefix) ends
+        # the supervisor without any client disconnect.
+        cli.sendall(b'{"id":8,"cmd":"die"}\n')
         rc = self._wait_proc_exit()
-        self.assertIsNotNone(rc, "supervisor did not exit after the service agent left")
+        self.assertIsNotNone(rc, "supervisor did not exit after its child died")
+        self.assertEqual(rc, 0)
         cli.close()
 
-    def test_no_agent_link_is_an_event_driven_wait_never_a_deadline(self):
-        self._start([])
-        # No AGENT link: the supervisor waits INDEFINITELY (the service may
-        # not have started at all when the supervisor comes up — the 15 s
-        # bug). It must still be alive after two seconds, with the wait
-        # logged; no READY, nothing spawned.
+    def test_no_service_flag_is_an_event_driven_wait_never_a_deadline(self):
+        import socket as _socket
+        import select
+
+        self._start()
+        # No service flag: the supervisor waits INDEFINITELY (the service
+        # may not have started at all when the supervisor comes up — the
+        # 15 s bug). It must still be alive after two seconds, with the
+        # wait logged; no READY, nothing spawned.
         time.sleep(2.0)
         self.assertIsNone(self.proc.poll(),
-                          "supervisor gave up while no agent had linked yet")
+                          "supervisor gave up while the service had not announced itself")
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
             log = fh.read()
-        self.assertIn("waiting for the OrcaWineBridge service agent link (no timeout)", log)
-        import select
+        self.assertIn("waiting for the OrcaWineBridge service flag (no timeout)", log)
+        self.assertNotIn("spawn wine=", log)
         has_output = bool(select.select([self.proc.stdout], [], [], 0.3)[0])
         out = (self.proc.stdout.read1(16) or b"") if has_output else b""
-        self.assertNotIn(b"READY", out, f"READY without an agent link: {out!r}")
-        # The only event-driven exit before any agent links: its client
-        # leaving (the extension reader that owned the wait is gone).
-        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.assertNotIn(b"READY", out, f"READY without the service flag: {out!r}")
+        # The only event-driven exit before any spawn: its client leaving
+        # (the extension reader that owned the wait is gone).
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         cli.settimeout(3.0)
         cli.connect(self.sock_path)
-        # The extension client always speaks right after connecting (a ping);
-        # a client that then leaves before any agent ever linked is the
-        # event-driven exit signal for the supervisor.
         cli.sendall(b'{"id":1,"cmd":"ping"}\n')
         cli.close()
         rc = self._wait_proc_exit()
@@ -483,37 +526,62 @@ class ServiceSockE2ETests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(os.path.exists(self.sock_path), "socket left behind on exit")
 
-    def test_client_may_connect_before_the_agent_links(self):
-        self._start([])
+    def test_client_may_connect_before_the_service_announces(self):
+        import socket as _socket
+
+        self._start()
         # The extension connects first and waits for READY; the service
-        # agent links in afterwards — the real Proton boot order.
-        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # starts afterwards and its flag appears — the real boot order.
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         cli.settimeout(3.0)
         cli.connect(self.sock_path)
-        ag = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        ag.settimeout(3.0)
-        ag.connect(self.sock_path)
-        ag.sendall(b"AGENT 64 late-1.0\n")
+        self._write(self.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
         ready = self.proc.stdout.readline()
         self.assertIn(b"READY", ready)
-        # Now routing works both ways.
+        # Now routing works both ways through the spawned child.
         cli.sendall(b'{"id":9,"cmd":"ping"}\n')
-        got = ag.recv(4096)
-        self.assertIn(b"ping", got)
-        ag.sendall(b'{"id":9,"ok":true,"version":"late-64"}\n')
-        resp = cli.recv(4096)
-        self.assertIn(b'"id":9', resp)
-        ag.close()
+        end = time.time() + 3
+        resp = b""
+        while time.time() < end and b'"id":9' not in resp:
+            try:
+                resp += cli.recv(4096)
+            except OSError:
+                break
+        self.assertIn(b'"ok"', resp, f"child never answered: {resp!r}")
+        cli.close()
+
+    def test_service_flag_disappearing_ends_the_supervisor(self):
+        import socket as _socket
+
+        self._start(with_flag=True)
+        ready = self.proc.stdout.readline()
+        self.assertIn(b"READY", ready)
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        # The service's idle watcher stopped the service: the flag is
+        # deleted — the prefix is closing even though the client stays.
+        os.remove(self.flag_path)
+        rc = self._wait_proc_exit()
+        self.assertIsNotNone(rc, "supervisor did not exit after the flag vanished")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.sock_path),
+                         "socket file survived the supervisor exit")
         cli.close()
 
     def test_second_supervisor_is_refused_on_same_socket(self):
-        self._start([])
+        import socket as _socket
+
+        self._start(with_flag=True)
         # The flock arbitration: a second supervisor for the same socket
         # loses the lock and exits at once (rc=2) — while the first one
         # keeps serving.
-        b_cmd = [SOCK_BIN, "--sock", self.sock_path]
+        b_cmd = [SOCK_BIN, "--sock", self.sock_path, "--svc-flag", self.flag_path,
+                 "--wine", self.wine_cmd,
+                 "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
         b_proc = subprocess.Popen(b_cmd, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
+                                  stderr=subprocess.DEVNULL,
+                                  env=dict(os.environ, FAKE_AGENT_SCRIPT="/bin/true"))
         try:
             b_rc = None
             end = time.time() + 5
@@ -528,15 +596,9 @@ class ServiceSockE2ETests(unittest.TestCase):
             if b_proc.poll() is None:
                 b_proc.kill()
             b_proc.stdout and b_proc.stdout.close()
-        # The first supervisor is unaffected: an agent still links in and
-        # gets the READY handshake.
-        ag = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        ag.settimeout(3.0)
-        ag.connect(self.sock_path)
-        ag.sendall(b"AGENT 64 fake-1.0\n")
+        # The first supervisor is unaffected: it saw the flag and spawned.
         ready = self.proc.stdout.readline()
         self.assertIn(b"READY", ready)
-        ag.close()
 
 
 if __name__ == "__main__":

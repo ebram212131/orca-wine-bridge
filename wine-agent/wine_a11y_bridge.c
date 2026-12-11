@@ -11,7 +11,11 @@
  * Hooks SetWinEventHook(WINEVENT_OUTOFCONTEXT), coordinates MSAA/UIA
  * (bridge_uia_msaa.c), Win32/CommCtrl controls (bridge_controls.c), and
  * NVDA Controller ncalrpc (bridge_nvda_rpc.c), serving newline-delimited JSON
- * over stdio pipes to wine-a11y-sock.
+ * over stdio pipes to wine-a11y-sock — the one and only transport, the v0.9
+ * mechanism that works on every Wine and Proton: the LINUX supervisor spawns
+ * this exe with pipe stdin/stdout, so no Windows process ever touches the
+ * AF_UNIX socket (the socket stays Linux-side only, between the supervisor
+ * and the Orca extension).
  *
  * It also carries the BlindGameTalk stand-in behaviour programs probe for:
  * a hidden top-level "NVDA" window (class "wxWindowClassNR"), the system
@@ -37,35 +41,26 @@ static HANDLE g_stdout_handle = INVALID_HANDLE_VALUE;
  *
  * --service: this process was started by the prefix's own services.exe (it
  * is registered as a real Windows service, rpc-bridge style). It is ONLY a
- * supervisor: it spawns plain agent children (the exact process a manual
- * run is) marked with the OWB_SVC_CHILD environment variable, so each child
- * attaches itself to the interactive desktop (WinSta0\Default) and owns the
- * windows, hooks and UIA client where the games live. --sock <path> is the
- * supervisor link every agent child uses (direct-link mode). --stdio
- * (no --sock) keeps the legacy pipe transport for manual runs. */
-static SOCKET g_sock = INVALID_SOCKET;   /* supervisor link (service modes) */
+ * beacon: it announces the bridge's presence by writing a small flag file
+ * inside the prefix — that flag IS the service's message and the Linux
+ * supervisor's event-driven spawn trigger — it runs the prefix-idle watcher
+ * so the prefix can close when the game is gone, and it deletes the flag on
+ * the way out. It never spawns agents and never touches sockets: the agents
+ * are spawned by the LINUX supervisor as stdio pipe children (the v0.9
+ * transport), so the AF_UNIX socket stays Linux-side only. --sock <path> is
+ * recorded for the flag content and diagnostics. */
 static char g_sock_path[1080] = "";      /* Linux AF_UNIX path the supervisor binds */
 static int g_service_mode = 0;           /* started by services.exe */
 static int g_install_requested = 0;      /* --service-install: register and exit */
 static int g_remove_requested = 0;       /* --service-remove: stop and delete */
-static int g_svc_child = 0;              /* OWB_SVC_CHILD: plain agent under the service */
 static volatile LONG g_service_stop = 0; /* SCM stop / prefix-idle shutdown */
 static SERVICE_STATUS_HANDLE g_svc_handle = 0;
 static SERVICE_STATUS g_svc_status;
 static HANDLE g_svc_stop_event = NULL;   /* named event the service signals */
-static HANDLE g_svc_child_proc = NULL;   /* the plain agent child (own bitness) */
-static HANDLE g_svc_sibling_proc = NULL; /* the WoW64 sibling child */
 /* Service-layer entry points, defined near the end of this file. */
-static DWORD WINAPI sock_client_thread_proc(LPVOID arg);
 static DWORD WINAPI idle_watch_thread_proc(LPVOID arg);
-static DWORD WINAPI svc_child_stop_thread_proc(LPVOID arg);
-/* Supervisor-link transport helpers, defined in the direct-link section. */
-static int link_up(void);
-static int link_send_all(const char *buf, size_t len);
-static void link_down(void);
 
-static HANDLE g_inst_mutex = NULL;       /* single-instance mutex (stdio+link modes) */
-static int g_link_early = 0;             /* sock threads already started by main, pre-init */
+static HANDLE g_inst_mutex = NULL;       /* single-instance mutex (stdio mode) */
 static HMODULE g_hook_dll_mod = NULL;    /* wine-a11y-hook[32].dll of this bitness */
 static HHOOK g_menu_hook = NULL;
 static HHOOK g_getmsg_hook = NULL;
@@ -192,13 +187,7 @@ void append_wbuf(wchar_t *dst, size_t dstChars, const wchar_t *src) {
 static void send_line(const char *line) {
     if (!line) return;
     EnterCriticalSection(&g_io_lock);
-    if (link_up()) {
-        size_t total = strlen(line);
-        int broken = (link_send_all(line, total) != 0) || (link_send_all("\n", 1) != 0);
-        if (broken) {
-            link_down();
-        }
-    } else if (g_stdout_handle != INVALID_HANDLE_VALUE) {
+    if (g_stdout_handle != INVALID_HANDLE_VALUE) {
         size_t total = strlen(line);
         size_t sent = 0;
         while (sent < total) {
@@ -1147,7 +1136,11 @@ static int agent_init(void) {
         }
     }
 
-    if (!g_link_early) {
+    /* One-time init: agent_init may retry (single-instance mutex races), so
+     * guard the CRITICAL_SECTION against double initialization. */
+    static int io_started = 0;
+    if (!io_started) {
+        io_started = 1;
         InitializeCriticalSection(&g_io_lock);
         g_main_tid = GetCurrentThreadId();
     }
@@ -1216,28 +1209,14 @@ static int agent_init(void) {
     start_nvda_rpc_server();
 #endif
 
-    if (g_sock_path[0] != 0) {
-        if (!g_link_early) {
-            /* main() normally starts these threads BEFORE this init, so
-             * windows/hooks/UIA can never delay the supervisor link and a
-             * single-instance mutex race cannot kill the service. */
-            g_io_thread = CreateThread(NULL, 0, sock_client_thread_proc, NULL, 0, NULL);
-            /* Every linking agent watches the prefix itself — the service
-             * process never runs agent_init, it only supervises its children,
-             * so the children own both the supervisor link and the idle
-             * auto-stop. */
-            CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
-            if (g_svc_child) {
-                CreateThread(NULL, 0, svc_child_stop_thread_proc, NULL, 0, NULL);
-            }
-        }
-    } else {
-        g_stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
-        g_stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        g_io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
-    }
-    fprintf(stderr, "wine-a11y-bridge %s ready (version=%s hook=%p uia=%p)\n",
-            g_sock_path[0] ? "link" : "stdio", BRIDGE_VERSION, (void *)g_event_hook, (void *)g_uia);
+    /* stdio pipes are the one and only transport (the v0.9 mechanism): the
+     * Linux supervisor spawned us with pipe stdin/stdout, so requests come
+     * in on stdin and responses/events go out on stdout. */
+    g_stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+    g_stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    g_io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
+    fprintf(stderr, "wine-a11y-bridge stdio ready (version=%s hook=%p uia=%p)\n",
+            BRIDGE_VERSION, (void *)g_event_hook, (void *)g_uia);
     fflush(stderr);
     return 1;
 }
@@ -1289,56 +1268,17 @@ static void agent_cleanup(void) {
     }
 }
 
-/* --- Direct supervisor link (service / --sock mode) -----------------------
- *
- * The service agent connects to the supervisor's AF_UNIX socket itself and
- * speaks the same newline-delimited JSON the stdio transport uses, opening
- * with an "AGENT <bits> <version>" handshake line (the supervisor classifies
- * peers by that first line). While the link is down the agent keeps serving
- * in-game clients (hooks, rings, RPC) and retries every 2 seconds until the
- * supervisor binds the socket — the bridge is therefore up BEFORE the game
- * and never needs a host-side spawn.
- *
- * Two transports, the same unix socket, no TCP anywhere:
- *   1. ws2_32 AF_UNIX — the clean path, but ONLY Wine-Staging 10.2+ has it:
- *      upstream Wine implements no AF_UNIX in ws2_32 at all, so on every
- *      normal Wine/Proton socket(AF_UNIX) fails with WSAEAFNOSUPPORT (this
- *      was the reason service agents never linked).
- *   2. Raw Linux syscalls — socket(2)/connect(2)/read(2)/write(2)/close(2)
- *      issued directly from this PE process (syscall on x86_64, int 0x80 on
- *      i386). The unix socket is a kernel feature and does not care that
- *      ws2_32 lacks it, so this is the path that makes the service agent
- *      link in on every Wine and Proton. Wine-only by design: on real
- *      Windows there is no kernel to call.
- *
- * The agent picks transport 1 when available and falls back to 2 otherwise
- * (also when a ws2_32 connect fails with something other than "supervisor
- * not bound yet"). Every transport decision, failure and link-up is
- * appended to agent-diag.log next to the agent executable; the Linux
- * supervisor mirrors that file into its own log while it waits, so one log
- * answers "why has nothing linked yet".
- */
-
-#ifndef AF_UNIX
-#define AF_UNIX 1
-#endif
-
-struct wab_sockaddr_un {
-    unsigned short sun_family;
-    char sun_path[108];
-};
-
 /* --- diagnostic log (agent-diag.log next to this exe) --------------------- */
 
 static wchar_t g_diag_path_w[MAX_PATH] = L"";
 
 static const char *diag_role(void) {
 #ifdef _WIN64
-    if (g_service_mode) return "svc-supervisor-64";
-    return g_svc_child ? "agent64/svc-child" : "agent64";
+    if (g_service_mode) return "service-beacon-64";
+    return "agent64";
 #else
-    if (g_service_mode) return "svc-supervisor-32";
-    return g_svc_child ? "agent32/svc-child" : "agent32";
+    if (g_service_mode) return "service-beacon-32";
+    return "agent32";
 #endif
 }
 
@@ -1369,339 +1309,6 @@ static void setup_diag_path(void) {
     g_diag_path_w[MAX_PATH - 1] = L'\0';
 }
 
-/* --- raw Linux syscalls (transport 2) -------------------------------------- */
-
-#ifdef _WIN64
-static long long raw_sys(long long n, long long a, long long b, long long c) {
-    long long ret;
-    __asm__ volatile ("syscall"
-                      : "=a"(ret)
-                      : "a"(n), "D"(a), "S"(b), "d"(c)
-                      : "rcx", "r11", "memory");
-    return ret;
-}
-#else
-static long raw_sys(long n, long a, long b, long c) {
-    long ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "a"(n), "b"(a), "c"(b), "d"(c)
-                      : "memory");
-    return ret;
-}
-#endif
-
-#define RAW_AF_UNIX      1
-#define RAW_SOCK_STREAM  1
-/* Syscall numbers: x86_64 has direct socket(2)/connect(2); i386 multiplexes
- * them through socketcall(2) and numbers read/write/close differently. */
-#ifdef _WIN64
-#define RAW_SYS_READ     0
-#define RAW_SYS_WRITE    1
-#define RAW_SYS_CLOSE    3
-#define RAW_SYS_SOCKET   41
-#define RAW_SYS_CONNECT  42
-#else
-#define RAW_SYS_READ     3
-#define RAW_SYS_WRITE    4
-#define RAW_SYS_CLOSE    6
-#endif
-#define RAW_SYS_SOCKETCALL 102
-#define RAW_SC_SOCKET    1
-#define RAW_SC_CONNECT   3
-
-/* sys_socket(2): returns a raw fd, or a negative errno. */
-static long long raw_socket_unix(void) {
-#ifdef _WIN64
-    return raw_sys(RAW_SYS_SOCKET, RAW_AF_UNIX, RAW_SOCK_STREAM, 0);
-#else
-    long args[3] = { RAW_AF_UNIX, RAW_SOCK_STREAM, 0 };
-    return raw_sys(RAW_SYS_SOCKETCALL, RAW_SC_SOCKET, (long)args, 0);
-#endif
-}
-
-/* sys_connect(2) to the supervisor's unix socket: 0 or -1. */
-static int raw_connect_unix(long long fd, const char *path) {
-    struct wab_sockaddr_un su;
-    memset(&su, 0, sizeof(su));
-    su.sun_family = RAW_AF_UNIX;
-    strncpy(su.sun_path, path, sizeof(su.sun_path) - 1);
-#ifdef _WIN64
-    long long r = raw_sys(RAW_SYS_CONNECT, fd, (long long)&su, (long long)sizeof(su));
-#else
-    long args[3] = { (long)fd, (long)&su, (long)sizeof(su) };
-    long r = raw_sys(RAW_SYS_SOCKETCALL, RAW_SC_CONNECT, (long)args, 0);
-#endif
-    return (r == 0) ? 0 : -1;
-}
-
-static int raw_send_all(long long fd, const char *buf, int len) {
-    int off = 0;
-    while (off < len) {
-#ifdef _WIN64
-        long long n = raw_sys(RAW_SYS_WRITE, fd, (long long)(buf + off), (long long)(len - off));
-#else
-        long n = raw_sys(RAW_SYS_WRITE, fd, (long)(buf + off), (long)(len - off));
-#endif
-        if (n <= 0) return -1;
-        off += (int)n;
-    }
-    return 0;
-}
-
-static int raw_recv(long long fd, char *buf, int len) {
-    for (;;) {
-#ifdef _WIN64
-        long long n = raw_sys(RAW_SYS_READ, fd, (long long)buf, (long long)len);
-#else
-        long n = raw_sys(RAW_SYS_READ, fd, (long)buf, (long)len);
-#endif
-        if (n == -4 /* EINTR */) continue;
-        return (int)n; /* >0 bytes, 0 = peer closed, negative = -errno */
-    }
-}
-
-static void raw_close(long long fd) {
-#ifdef _WIN64
-    raw_sys(RAW_SYS_CLOSE, fd, 0, 0);
-#else
-    raw_sys(RAW_SYS_CLOSE, fd, 0, 0);
-#endif
-}
-
-static const char *link_bits_name(void) {
-#ifdef _WIN64
-    return "64";
-#else
-    return "32";
-#endif
-}
-
-/* --- unified link layer -----------------------------------------------------
- *
- * One active connection to the supervisor, over whichever transport won:
- * g_sock (ws2_32) or g_rawfd (raw syscalls). The choice is sticky for the
- * process lifetime; the link retries forever, every 2 s, until the
- * supervisor's socket appears. */
-
-static int g_use_raw = 0;             /* raw-syscall transport (no AF_UNIX in ws2_32) */
-static long long g_rawfd = -1;        /* raw transport fd when g_use_raw */
-static int g_transport_decided = 0;
-static long long g_link_fails = 0;
-
-static int link_up(void) {
-    return g_use_raw ? (g_rawfd >= 0) : (g_sock != INVALID_SOCKET);
-}
-
-static int link_send_all(const char *buf, size_t len) {
-    if (g_use_raw) {
-        return raw_send_all(g_rawfd, buf, (int)len);
-    }
-    size_t off = 0;
-    while (off < len) {
-        int n = send(g_sock, buf + off, (int)(len - off), 0);
-        if (n <= 0) return -1;
-        off += (size_t)n;
-    }
-    return 0;
-}
-
-static int link_recv(char *buf, int len) {
-    if (g_use_raw) return raw_recv(g_rawfd, buf, len);
-    int n = recv(g_sock, buf, len, 0);
-    return (n == SOCKET_ERROR) ? -1 : n;
-}
-
-static void link_down(void) {
-    if (g_use_raw) {
-        if (g_rawfd >= 0) {
-            raw_close(g_rawfd);
-            g_rawfd = -1;
-        }
-    } else if (g_sock != INVALID_SOCKET) {
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-    }
-}
-
-/* Rate-limited diagnostics: the first failure and every 15th one land in
- * agent-diag.log; the supervisor mirrors them while it waits. */
-static void link_fail_tick(const char *why) {
-    g_link_fails++;
-    if (g_link_fails == 1 || g_link_fails % 15 == 0) {
-        diag_log("link attempt #%lld failed: %s (retrying every 2 s)",
-                 g_link_fails, why);
-    }
-}
-
-static void link_established(const char *transport) {
-    if (g_link_fails) {
-        diag_log("LINK UP via %s after %lld failed attempt(s): %s",
-                 transport, g_link_fails, g_sock_path);
-    } else {
-        diag_log("LINK UP via %s: %s", transport, g_sock_path);
-    }
-    g_link_fails = 0;
-    fprintf(stderr, "wine-a11y-bridge: supervisor link up (%s transport %s)\n",
-            transport, g_sock_path);
-    fflush(stderr);
-}
-
-/* Transport choice, made once: ws2_32 AF_UNIX when the wine has it (only
- * Wine-Staging 10.2+), raw syscalls everywhere else. Also re-entered after
- * a ws2_32 connect failure that is not "supervisor not bound yet". */
-static void decide_transport(void) {
-    if (g_transport_decided || g_use_raw) return;
-    SOCKET probe = socket(AF_UNIX, SOCK_STREAM, 0);
-    g_transport_decided = 1;
-    if (probe == INVALID_SOCKET) {
-        int err = WSAGetLastError();
-        g_use_raw = 1;
-        diag_log("transport: ws2_32 AF_UNIX socket() failed err=%d — raw syscalls "
-                 "(upstream Wine implements no AF_UNIX in ws2_32)", err);
-        return;
-    }
-    closesocket(probe);
-    diag_log("transport: ws2_32 AF_UNIX available");
-}
-
-static void post_client_line(const char *line, size_t len) {
-    char *copy = malloc(len + 1);
-    if (!copy) return;
-    memcpy(copy, line, len);
-    copy[len] = '\0';
-    if (!PostThreadMessageW(g_main_tid, WM_CLIENT_CMD, 0, (LPARAM)copy)) {
-        free(copy);
-    }
-}
-
-static DWORD WINAPI sock_client_thread_proc(LPVOID arg) {
-    (void)arg;
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        /* No winsock — the raw transport does not need it. */
-        g_use_raw = 1;
-        g_transport_decided = 1;
-        diag_log("WSAStartup failed — raw syscall transport");
-    }
-    char line[4096];
-    size_t pos = 0;
-    BOOL overflow = FALSE;
-    char rbuf[4096];
-    while (g_running && !g_service_stop) {
-        if (!link_up()) {
-            Sleep(2000);
-            if (!g_running || g_service_stop) break;
-            decide_transport();
-            if (g_use_raw) {
-                long long fd = raw_socket_unix();
-                if (fd < 0) {
-                    link_fail_tick("raw socket(AF_UNIX) failed");
-                    continue;
-                }
-                if (raw_connect_unix(fd, g_sock_path) != 0) {
-                    raw_close(fd);
-                    link_fail_tick("raw connect (supervisor not bound yet?)");
-                    continue;
-                }
-                char hs[96];
-                int hn = _snprintf(hs, sizeof(hs), "AGENT %s %s",
-                                   link_bits_name(), BRIDGE_VERSION);
-                if (hn > 0 &&
-                    raw_send_all(fd, hs, (size_t)hn) == 0 &&
-                    raw_send_all(fd, "\n", 1) == 0) {
-                    EnterCriticalSection(&g_io_lock);
-                    g_rawfd = fd;
-                    LeaveCriticalSection(&g_io_lock);
-                    link_established("raw-syscall");
-                } else {
-                    raw_close(fd);
-                    link_fail_tick("raw handshake send failed");
-                }
-                pos = 0;
-                overflow = FALSE;
-                continue;
-            }
-            SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-            if (s == INVALID_SOCKET) {
-                decide_transport();
-                continue;
-            }
-            struct wab_sockaddr_un su;
-            memset(&su, 0, sizeof(su));
-            su.sun_family = AF_UNIX;
-            strncpy(su.sun_path, g_sock_path, sizeof(su.sun_path) - 1);
-            if (connect(s, (struct sockaddr *)&su, (int)sizeof(su)) != 0) {
-                int err = WSAGetLastError();
-                closesocket(s);
-                if (err != WSAECONNREFUSED && err != WSAEWOULDBLOCK &&
-                    err != WSAEINVAL) {
-                    /* Not "supervisor not bound yet": this wine's AF_UNIX
-                     * is broken or half-implemented — raw syscalls instead. */
-                    g_use_raw = 1;
-                    diag_log("transport: ws2_32 connect failed err=%d — "
-                             "switching to raw syscalls", err);
-                } else {
-                    link_fail_tick("ws2_32 connect refused (supervisor not bound yet?)");
-                }
-                continue;
-            }
-            char hs[96];
-            int hn = _snprintf(hs, sizeof(hs), "AGENT %s %s", link_bits_name(), BRIDGE_VERSION);
-            if (hn > 0) {
-                size_t total = (size_t)hn;
-                size_t sent = 0;
-                int ok = 1;
-                while (sent < total) {
-                    int n = send(s, hs + sent, (int)(total - sent), 0);
-                    if (n <= 0) { ok = 0; break; }
-                    sent += (size_t)n;
-                }
-                if (ok && send(s, "\n", 1, 0) <= 0) ok = 0;
-                if (!ok) {
-                    closesocket(s);
-                    link_fail_tick("ws2_32 handshake send failed");
-                    continue;
-                }
-            }
-            EnterCriticalSection(&g_io_lock);
-            g_sock = s;
-            LeaveCriticalSection(&g_io_lock);
-            link_established("ws2_32");
-            pos = 0;
-            overflow = FALSE;
-            continue;
-        }
-        int n = link_recv(rbuf, (int)sizeof(rbuf));
-        if (n <= 0) {
-            EnterCriticalSection(&g_io_lock);
-            link_down();
-            LeaveCriticalSection(&g_io_lock);
-            pos = 0;
-            overflow = FALSE;
-            diag_log("link lost — retrying every 2 s");
-            continue;
-        }
-        for (int i = 0; i < n; i++) {
-            char ch = rbuf[i];
-            if (ch == '\n') {
-                if (!overflow && pos > 0) {
-                    post_client_line(line, pos);
-                }
-                pos = 0;
-                overflow = FALSE;
-            } else if (ch != '\r' && !overflow) {
-                if (pos + 1 < sizeof(line)) {
-                    line[pos++] = ch;
-                } else {
-                    overflow = TRUE;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
 /* --- Windows service plumbing (rpc-bridge + BlindGameTalk pattern) --------
  *
  * --service-install registers the running agent executable as an auto-start
@@ -1712,96 +1319,24 @@ static DWORD WINAPI sock_client_thread_proc(LPVOID arg) {
  * next time wineserver boots — before any game process exists — which is
  * exactly what makes Proton, Bottles, Lutris and CrossOver prefixes behave
  * like plain .wine. The service is started ONLY by services.exe auto-start
- * (Start=2): there is no manual-start path anywhere, and the supervisor's
- * event-driven wait absorbs whatever boot timing services.exe chooses.
+ * (Start=2): there is no manual-start path anywhere.
  *
- * The service process is ONLY the supervisor, exactly the way BlindGameTalk
- * runs its NVDA stand-in (BGT_SVC_CHILD): services.exe starts it outside
- * the interactive session, so owning the windows, hooks and UIA client
- * there would put them on the service desktop where games and the Tolk/SRAL
- * probes can never see them. Instead the supervisor spawns plain, classic
- * agent children — the exact process a manual run is — marked with the
- * OWB_SVC_CHILD environment variable, so each child attaches ITSELF to the
- * interactive desktop (WinSta0\Default) before it creates a single window.
- * The hidden NVDA window, the message window, the hooks and the UIA client
- * therefore live where the games live, which is the whole point of running
- * as a service. The children connect to the Linux supervisor themselves and
- * run the prefix-idle watcher; when the last game is gone they exit, and
- * with them the service.
+ * The service process is ONLY a beacon: it writes the service flag file
+ * inside the prefix the moment it comes up — that flag IS the service's
+ * message, and the Linux supervisor's event-driven wait triggers the stdio
+ * pipe agent spawn (the v0.9 transport) on it. It runs the prefix-idle
+ * watcher itself; when the last game is gone it deletes the flag — the
+ * supervisor sees the flag disappear and takes its agents down, so
+ * wineserver and the prefix can shut down. The service never spawns
+ * children and never opens a socket.
  *
- * Stopping: SCM stop, prefix shutdown and the children's own idle watcher
- * all converge through the named "Local\OrcaWineBridgeSvcStop" event; the
- * children take their normal WM_QUIT teardown (screen-reader flag cleared,
- * hooks unhooked) and the supervisor reports SERVICE_STOPPED only once the
- * children are really gone — so closing the game lets the prefix (and the
- * wineserver) shut down.
+ * Stopping: SCM stop, prefix shutdown and the idle watcher all converge
+ * through the named "Local\OrcaWineBridgeSvcStop" event; the flag is
+ * cleared before SERVICE_STOPPED is reported, so closing the game lets the
+ * prefix (and the wineserver) shut down.
  */
 
 static const wchar_t WBR_SVC_STOP_EVENT[] = L"Local\\OrcaWineBridgeSvcStop";
-static const wchar_t WBR_SVC_CHILD_ENV[] = L"OWB_SVC_CHILD";
-
-static BOOL running_as_service_child(void) {
-    wchar_t val[8];
-    DWORD n = GetEnvironmentVariableW(WBR_SVC_CHILD_ENV, val, 8);
-    return n > 0 && n < 8;
-}
-
-/* The service child's stop watcher: the named stop event reaches the plain
- * agent exactly like net stop reaches the reference stand-in — the child
- * takes its normal WM_QUIT teardown path instead of being killed. */
-static DWORD WINAPI svc_child_stop_thread_proc(LPVOID arg) {
-    (void)arg;
-    HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, WBR_SVC_STOP_EVENT);
-    if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, WBR_SVC_STOP_EVENT);
-    if (!ev) return 0;
-    DWORD rc = WaitForSingleObject(ev, INFINITE);
-    (void)rc;
-    CloseHandle(ev);
-    fprintf(stderr, "wine-a11y-bridge: service stop event — agent exiting\n");
-    fflush(stderr);
-    InterlockedExchange(&g_service_stop, 1);
-    g_running = 0;
-    PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
-    return 0;
-}
-
-/* Attach this process to the interactive desktop (WinSta0\Default) before
- * any window exists — the BGT_SVC_CHILD trick that lets a service-spawned
- * agent own real windows where the games run. Must run on the main thread
- * before the first window creation. The handles are deliberately kept open
- * for the life of the process: closing a window station the process is
- * assigned destroys the assignment. */
-static void attach_interactive_desktop(void) {
-    HWINSTA station = OpenWindowStationW(L"WinSta0", FALSE, GENERIC_READ);
-    if (!station) {
-        fprintf(stderr, "wine-a11y-bridge: OpenWindowStation(WinSta0) failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return;
-    }
-    if (!SetProcessWindowStation(station)) {
-        fprintf(stderr, "wine-a11y-bridge: SetProcessWindowStation failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return;
-    }
-    HDESK desk = OpenDesktopW(L"Default", 0, FALSE,
-                              GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE);
-    if (!desk) {
-        fprintf(stderr, "wine-a11y-bridge: OpenDesktop(Default) failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return;
-    }
-    if (!SetThreadDesktop(desk)) {
-        fprintf(stderr, "wine-a11y-bridge: SetThreadDesktop failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return;
-    }
-    fprintf(stderr, "wine-a11y-bridge: service child attached to WinSta0\\Default\n");
-    fflush(stderr);
-}
 
 static DWORD WINAPI service_handler_ex(DWORD control, DWORD evtype, LPVOID evdata, LPVOID ctx) {
     (void)evtype; (void)evdata; (void)ctx;
@@ -1827,69 +1362,51 @@ static void report_svc_state(DWORD state) {
     SetServiceStatus(g_svc_handle, &g_svc_status);
 }
 
-/* The service children's environment: the full parent block plus
- * OWB_SVC_CHILD=1, so each child knows to attach itself to the interactive
- * desktop (and so nothing outside a service spawn ever carries the mark). */
-static wchar_t *build_child_env(void) {
-    LPWCH block = GetEnvironmentStringsW();
-    if (!block) return NULL;
-    size_t total = 0;
-    for (LPWCH p = block; *p; ) {
-        size_t l = wcslen(p) + 1;
-        total += l;
-        p += l;
+/* The service's announcement flag: a small file written INSIDE the prefix
+ * (drive_c\windows\orca-bridge-svc.flag, derived from this exe's own
+ * location so system32 and syswow64 installs both land in the same
+ * windows directory). Its existence IS the "service is up" message the
+ * Linux supervisor's event-driven wait triggers on; deleting it is the
+ * "prefix closing" message. Contents are informational only. */
+static wchar_t g_svc_flag_path_w[MAX_PATH] = L"";
+
+static BOOL svc_flag_path_init(void) {
+    if (g_svc_flag_path_w[0]) return TRUE;
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return FALSE;
+    wchar_t *cut = NULL;
+    for (wchar_t *p = exe; (p = wcschr(p, L'\\')) != NULL; p++) {
+        if (_wcsnicmp(p, L"\\system32", 9) == 0 || _wcsnicmp(p, L"\\syswow64", 9) == 0) {
+            cut = p;
+        }
     }
-    wchar_t *env = (wchar_t *)malloc((total + 64) * sizeof(wchar_t));
-    if (!env) {
-        FreeEnvironmentStringsW(block);
-        return NULL;
+    if (cut) *cut = L'\0';
+    else {
+        wchar_t *slash = wcsrchr(exe, L'\\');
+        if (!slash) return FALSE;
+        *slash = L'\0';
     }
-    wchar_t *w = env;
-    size_t nlen = wcslen(WBR_SVC_CHILD_ENV);
-    memcpy(w, WBR_SVC_CHILD_ENV, nlen * sizeof(wchar_t));
-    w += nlen;
-    *w++ = L'=';
-    *w++ = L'1';
-    *w++ = L'\0';
-    memcpy(w, block, total * sizeof(wchar_t));
-    w += total;
-    *w = L'\0';
-    FreeEnvironmentStringsW(block);
-    return env;
+    _snwprintf(g_svc_flag_path_w, MAX_PATH - 1, L"%s\\orca-bridge-svc.flag", exe);
+    g_svc_flag_path_w[MAX_PATH - 1] = L'\0';
+    return TRUE;
 }
 
-/* Spawn one plain agent child (the real bridge) on the interactive desktop:
- * the same exe a manual run is, linked to the Linux supervisor over --sock,
- * marked OWB_SVC_CHILD so it attaches itself to WinSta0\Default. */
-static HANDLE spawn_agent_child(const wchar_t *exe) {
-    wchar_t sock_w[512];
-    MultiByteToWideChar(CP_UTF8, 0, g_sock_path, -1, sock_w, 512);
-    wchar_t cmd[1400];
-    _snwprintf(cmd, 1399, L"\"%s\" --sock \"%s\"", exe, sock_w);
-    cmd[1399] = L'\0';
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.lpDesktop = (LPWSTR)L"WinSta0\\Default"; /* belt and braces: the child also self-attaches */
-    memset(&pi, 0, sizeof(pi));
-    wchar_t *env = build_child_env();
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, (LPVOID)env, NULL, &si, &pi);
-    if (env) free(env);
-    if (!ok) {
-        fprintf(stderr, "wine-a11y-bridge: agent child spawn failed %lu (%ls)\n",
-                (unsigned long)GetLastError(), exe);
-        fflush(stderr);
-        return NULL;
-    }
-    CloseHandle(pi.hThread);
-    fprintf(stderr, "wine-a11y-bridge: agent child spawned pid=%lu\n",
-            (unsigned long)pi.dwProcessId);
-    fflush(stderr);
-    return pi.hProcess;
+static BOOL svc_flag_write(void) {
+    if (!svc_flag_path_init()) return FALSE;
+    FILE *f = _wfopen(g_svc_flag_path_w, L"w");
+    if (!f) return FALSE;
+    fprintf(f, "ORCA-WINE-BRIDGE-SERVICE\nsock=%s\nversion=%s\npid=%lu\n",
+            g_sock_path, BRIDGE_VERSION, (unsigned long)GetCurrentProcessId());
+    fclose(f);
+    diag_log("service flag written (%ls)", g_svc_flag_path_w);
+    return TRUE;
 }
 
-static void spawn_wow64_sibling(void);
+static void svc_flag_clear(void) {
+    if (!g_svc_flag_path_w[0]) return;
+    DeleteFileW(g_svc_flag_path_w);
+    diag_log("service flag cleared (%ls)", g_svc_flag_path_w);
+}
 
 static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
     (void)argc; (void)argv;
@@ -1902,72 +1419,28 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
     report_svc_state(SERVICE_START_PENDING);
 
     g_svc_stop_event = CreateEventW(NULL, TRUE, FALSE, WBR_SVC_STOP_EVENT);
-    diag_log("service starting (services.exe) — spawning plain agent children");
+    diag_log("service starting (services.exe) — beacon mode, no children, no sockets");
 
-    /* Spawn the plain agents, then report running — the same order the
-     * reference uses: the service is up and its children are already
-     * linking to the Linux supervisor when SERVICE_RUNNING lands. */
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) {
-        g_svc_status.dwServiceSpecificExitCode = 1;
-        diag_log("service start failed: GetModuleFileName failed");
-        report_svc_state(SERVICE_STOPPED);
-        return;
+    /* Announce the bridge: write the service flag INSIDE the prefix. This
+     * flag IS the service's message to the Linux supervisor — the moment it
+     * appears, the supervisor spawns the stdio pipe agents (the v0.9
+     * transport). services.exe auto-started us at wineserver boot, so in
+     * the usual case the flag is on disk long before any supervisor runs. */
+    if (!svc_flag_write()) {
+        diag_log("service running: FLAG WRITE FAILED %lu", (unsigned long)GetLastError());
     }
-    g_svc_child_proc = spawn_agent_child(exe);
-    spawn_wow64_sibling();
-    diag_log("service running: primary-child=%s sibling=%s",
-             g_svc_child_proc ? "spawned" : "SPAWN FAILED",
-             g_svc_sibling_proc ? "spawned" : "none/failed");
     report_svc_state(SERVICE_RUNNING);
 
-    /* Supervisor wait: the named stop event, or the primary child leaving
-     * (its own prefix-idle watcher decided the prefix is done, or it
-     * crashed). The WoW64 sibling exiting alone is not a stop — the primary
-     * agent keeps serving its own bitness. */
-    while (g_svc_child_proc || g_svc_sibling_proc) {
-        HANDLE waits[3];
-        int n = 0;
-        if (g_svc_stop_event) waits[n++] = g_svc_stop_event;
-        if (g_svc_child_proc) waits[n++] = g_svc_child_proc;
-        if (g_svc_sibling_proc) waits[n++] = g_svc_sibling_proc;
-        if (n == 0) break;
-        DWORD rc = WaitForMultipleObjects((DWORD)n, waits, FALSE, INFINITE);
-        if (rc < WAIT_OBJECT_0 + (DWORD)n) {
-            int idx = (int)(rc - WAIT_OBJECT_0);
-            if (g_svc_stop_event && idx == 0) {
-                break; /* SCM stop or prefix shutdown */
-            }
-            if (g_svc_child_proc && waits[idx] == g_svc_child_proc) {
-                break; /* primary child gone: idle stop or crash */
-            }
-            if (g_svc_sibling_proc && waits[idx] == g_svc_sibling_proc) {
-                CloseHandle(g_svc_sibling_proc);
-                g_svc_sibling_proc = NULL;
-                continue;
-            }
-        } else {
-            break; /* WAIT_FAILED: nothing to wait on anymore */
-        }
-    }
+    /* The service runs the prefix-idle watcher itself now (it has no agent
+     * children): when the last game is gone the watcher fires the same
+     * named stop event an SCM stop uses, the flag is deleted, and the
+     * supervisor — which watches the flag — takes its agents down too. */
+    HANDLE idle_thread = CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
+    (void)idle_thread;
+    WaitForSingleObject(g_svc_stop_event, INFINITE);
+    diag_log("service stopping (stop event / prefix idle)");
 
-    /* The children saw the event too; give them their normal teardown. */
-    if (g_svc_child_proc || g_svc_sibling_proc) {
-        if (g_svc_stop_event) SetEvent(g_svc_stop_event);
-        HANDLE procs[2];
-        int pn = 0;
-        if (g_svc_child_proc) procs[pn++] = g_svc_child_proc;
-        if (g_svc_sibling_proc) procs[pn++] = g_svc_sibling_proc;
-        DWORD wr = WaitForMultipleObjects((DWORD)pn, procs, TRUE, 12000);
-        if (wr != WAIT_OBJECT_0) {
-            /* A stuck child must never lock the prefix. */
-            for (int i = 0; i < pn; i++) TerminateProcess(procs[i], 0);
-            WaitForMultipleObjects((DWORD)pn, procs, TRUE, 5000);
-        }
-        for (int i = 0; i < pn; i++) CloseHandle(procs[i]);
-    }
-    if (g_svc_child_proc) g_svc_child_proc = NULL;
-    if (g_svc_sibling_proc) g_svc_sibling_proc = NULL;
+    svc_flag_clear();
     if (g_svc_stop_event) {
         CloseHandle(g_svc_stop_event);
         g_svc_stop_event = NULL;
@@ -2073,11 +1546,12 @@ static int service_remove(void) {
  *
  * The service must NOT keep the prefix alive: when the user closes the game
  * (Steam or any launcher), wineserver has to exit so the Proton prefix can
- * shut down. The watcher runs inside every service child and enumerates the
- * prefix's processes every 5 s; when nothing but wine's own system
- * processes and the bridge agents remain for three consecutive scans (after
- * a 60 s boot grace), the child exits and the service supervisor — which is
- * waiting on its children — reports the service stopped. */
+ * shut down. The watcher runs inside the SERVICE (the beacon) and
+ * enumerates the prefix's processes every 5 s; when nothing but wine's own
+ * system processes and the bridge agents remain for three consecutive
+ * scans (after a 60 s boot grace), it fires the same named stop event an
+ * SCM stop uses — the service deletes its flag and reports stopped, and
+ * the Linux supervisor (watching the flag) exits with its agents. */
 
 static int exe_in_idle_allowlist(const char *exe) {
     static const char *const allow[] = {
@@ -2133,56 +1607,15 @@ static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
             continue;
         }
         if (++quiet >= 3) {
-            fprintf(stderr, "wine-a11y-bridge: prefix idle — agent exiting so the prefix can close\n");
+            fprintf(stderr, "wine-a11y-bridge: prefix idle — service exiting so the prefix can close\n");
             fflush(stderr);
             InterlockedExchange(&g_service_stop, 1);
             g_running = 0;
-            PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
+            if (g_svc_stop_event) SetEvent(g_svc_stop_event);
             break;
         }
     }
     return 0;
-}
-
-/* --- WoW64 sibling for the service supervisor ------------------------------
- *
- * The service supervises ONE plain child of its own bitness. Since global
- * hooks are per-bitness, on a WoW64 prefix the supervisor spawns the
- * 32-bit build from syswow64 as a second plain child with the same --sock
- * link and the same OWB_SVC_CHILD mark; the siblings quit on their own via
- * the same prefix-idle watcher.
- */
-
-static void spawn_wow64_sibling(void) {
-#ifndef _WIN64
-    (void)spawn_agent_child; /* 32-bit service binary: no sibling exists */
-#else
-    wchar_t wowdir[MAX_PATH];
-    if (GetSystemWow64DirectoryW(wowdir, MAX_PATH) == 0) return; /* 32-bit-only wine */
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
-    /* ...\system32\wine-a11y-bridge.exe -> ...\syswow64\wine-a11y-bridge32.exe */
-    wchar_t *p = exe;
-    wchar_t *sys32 = NULL;
-    while ((p = wcschr(p, L'\\')) != NULL) {
-        if (_wcsnicmp(p, L"\\system32\\", 10) == 0) {
-            sys32 = p;
-            break;
-        }
-        p++;
-    }
-    if (!sys32) return;
-    wchar_t sib[MAX_PATH];
-    size_t head = (size_t)(sys32 - exe);
-    if (head + 64 >= MAX_PATH) return;
-    wmemcpy(sib, exe, head);
-    swprintf(sib + head, MAX_PATH - head, L"syswow64\\wine-a11y-bridge32.exe");
-    g_svc_sibling_proc = spawn_agent_child(sib);
-    if (g_svc_sibling_proc) {
-        fprintf(stderr, "wine-a11y-bridge: WoW64 sibling spawned\n");
-        fflush(stderr);
-    }
-#endif
 }
 
 int main(int argc, char **argv) {
@@ -2220,35 +1653,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         return 0;
-    }
-    if (running_as_service_child()) {
-        /* The BlindGameTalk service-child contract: attach to the
-         * interactive desktop BEFORE any window, ring or COM object is
-         * created, so the hidden NVDA window, the hooks and the UIA client
-         * live where the games run. The mark also arms the named stop-event
-         * watcher, so an SCM stop / prefix shutdown reaches this plain
-         * child exactly like `net stop` reaches the reference stand-in —
-         * the child takes its normal WM_QUIT teardown, never a kill. */
-        g_svc_child = 1;
-        diag_log("service child starting (sock=%s)", g_sock_path);
-        attach_interactive_desktop();
-    }
-    /* The supervisor link comes FIRST — before windows, hooks, UIA or the
-     * single-instance mutex — so nothing in init can delay or block the
-     * link the whole service architecture depends on. The service child
-     * may start long before the Linux supervisor binds its socket; the
-     * link thread simply retries every 2 s until it appears, forever, so
-     * the extension's event-driven wait always gets its agent. */
-    if (g_sock_path[0] != 0) {
-        InitializeCriticalSection(&g_io_lock);
-        g_main_tid = GetCurrentThreadId();
-        g_link_early = 1;
-        g_io_thread = CreateThread(NULL, 0, sock_client_thread_proc, NULL, 0, NULL);
-        CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
-        if (g_svc_child) {
-            CreateThread(NULL, 0, svc_child_stop_thread_proc, NULL, 0, NULL);
-        }
-        diag_log("link thread started early (sock=%s, transport chosen by probe)", g_sock_path);
     }
     /* agent_init can transiently fail (a same-bitness instance still holds
      * the single-instance mutex while it exits). Retrying instead of
