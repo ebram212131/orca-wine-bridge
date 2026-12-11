@@ -96,6 +96,29 @@ _UIA64_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy64.dll")
 _UIA32_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy32.dll")
 
 
+def _force_copy(src: str, dst: str) -> None:
+    """Copy src to dst, removing a read-only or symlinked destination first.
+
+    Proton prefixes ship system32 DLLs as symlinks to the Proton install's
+    lib dir (read-only) or as read-only files. ``shutil.copy2`` fails with
+    PermissionError when the destination is a symlink whose target is
+    read-only, because it writes THROUGH the symlink instead of replacing it.
+    Removing the symlink/file first and then copying a fresh file is the
+    fix — the copy creates a real file owned by the user.
+    """
+    try:
+        if os.path.islink(dst) or os.path.isfile(dst):
+            os.unlink(dst)
+    except OSError:
+        # If we can't remove it, try chmod then remove.
+        try:
+            os.chmod(dst, 0o644)
+            os.unlink(dst)
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
+
+
 def _deploy_controller_dlls(
     wine_prefix: str, wine_bin: str = "wine", prefix_env: dict[str, str] | None = None
 ) -> None:
@@ -144,7 +167,7 @@ def _deploy_controller_dlls(
             continue
         try:
             if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
-                shutil.copy2(src, dst)
+                _force_copy(src, dst)
                 if "wine-sapi-tts" in dst:
                     sapi_updated = True
         except OSError:
@@ -248,7 +271,7 @@ def _deploy_uia_proxy_dlls(
                 # Keep Wine's implementation as the forwarding target.
                 try:
                     if not os.path.exists(real) or os.path.getsize(real) != os.path.getsize(cur):
-                        shutil.copy2(cur, real)
+                        _force_copy(cur, real)
                 except OSError:
                     continue
         elif not os.path.isfile(real):
@@ -256,7 +279,7 @@ def _deploy_uia_proxy_dlls(
         try:
             if (not os.path.exists(cur) or os.path.getsize(cur) != os.path.getsize(src)
                     or not _is_uia_proxy(cur)):
-                shutil.copy2(src, cur)
+                _force_copy(src, cur)
                 staged = True
                 proxy_in_place = True
         except OSError as err:
@@ -687,7 +710,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.11.0"
+    VERSION = "0.11.1"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
