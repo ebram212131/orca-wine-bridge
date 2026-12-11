@@ -1276,8 +1276,10 @@ class WineBridge(Extension):
         # hook patch) work in Steam/Proton, Bottles, Lutris and CrossOver
         # exactly like in plain .wine. The supervisor runs listen-only and
         # the service agent links in; when the last game closes, the service
-        # stops itself so the Proton prefix can shut down. The legacy spawn
-        # below stays as the automatic fallback.
+        # stops itself so the Proton prefix can shut down. The service is the
+        # bridge's one and only starter: there is NO spawn fallback — a
+        # prefix without the service stays unbridged until the install below
+        # succeeds, exactly the way BlindGameTalk runs its stand-in.
         service_env = repair_agent_launch_env(dict(base_env), candidates[0])
         service_state = self._ensure_service(info, candidates[0], service_env)
         if service_state == "installed":
@@ -1285,23 +1287,25 @@ class WineBridge(Extension):
             # prefix down; the next launch starts with the service up.
             self._close_prefix(info, candidates[0], service_env)
             return None
-        if service_state == "registered":
-            client = self._launch_supervisor(info, base_env, candidates[0], no_spawn=True)
-            if client is not None:
-                return client
+        if service_state != "registered":
+            # No spawn fallback: the service is the only starter. Report and
+            # wait for the next window focus to retry the install.
             log.warning(
-                "WineBridge: service agent did not link on %s; falling back to spawn",
-                info.sock_path,
+                "WineBridge: service unavailable in %s (state=%s); bridge stays down "
+                "until the service installs — relaunch the game to retry",
+                info.wine_prefix, service_state,
             )
-
-        for wine_cmd in candidates:
-            _debug_log(f"launch attempt prefix={info.wine_prefix} wine_cmd={wine_cmd}")
-            client = self._launch_supervisor(info, base_env, wine_cmd, no_spawn=False)
-            if client is not None:
-                return client
-        log.warning("WineBridge: all wine candidates failed for %s (tried %s)",
-                    info.wine_prefix, candidates)
-        _debug_log(f"launch exhausted candidates={candidates} prefix={info.wine_prefix}")
+            _debug_log(f"launch service-state={service_state} prefix={info.wine_prefix}")
+            return None
+        client = self._launch_supervisor(info, base_env)
+        if client is not None:
+            return client
+        log.warning(
+            "WineBridge: service agent did not link on %s within the grace window; "
+            "the supervisor exited — will retry on the next window focus",
+            info.sock_path,
+        )
+        _debug_log(f"launch no-link prefix={info.wine_prefix}")
         return None
 
     def _try_connect(self, info: WineProcessInfo) -> WineBridgeClient | None:
@@ -1394,8 +1398,9 @@ class WineBridge(Extension):
         OrcaWineBridge service, "installed" when this call installed it (the
         caller then shuts the prefix down once so the registration commits),
         and "failed" when the service path is unavailable (agent not staged,
-        wine command failed) — the caller falls back to the legacy
-        supervisor spawn in that case.
+        wine command failed). There is no spawn fallback: the service is the
+        bridge's one and only starter, so "failed" simply keeps the bridge
+        down until the next window focus retries the install.
         """
         if _service_registered(info.wine_prefix):
             return "registered"
@@ -1469,33 +1474,25 @@ class WineBridge(Extension):
         _debug_log(f"prefix close done {info.wine_prefix}")
 
     def _launch_supervisor(
-        self, info: WineProcessInfo, base_env: dict[str, str], wine_cmd: str,
-        no_spawn: bool = False,
+        self, info: WineProcessInfo, base_env: dict[str, str],
     ) -> WineBridgeClient | None:
         """Start the Linux supervisor for this prefix and wait for an agent.
 
-        ``no_spawn=True`` is the service mode: the supervisor binds the
-        socket and waits for the OrcaWineBridge service agent's link (its
-        READY line is emitted when the agent connects or when the built-in
-        spawn fallback fires), so the extension's single readline() still
-        blocks on a kernel event.
+        The supervisor never spawns anything (there is no spawn fallback —
+        the Windows service is the only starter): it binds the socket and
+        waits for the OrcaWineBridge service agent's link. Its READY line is
+        emitted the moment an agent links in; stdout hits EOF when the
+        supervisor gives up (no agent within the grace window) or when the
+        prefix is closing, so the extension's single readline() still blocks
+        on a kernel event.
         """
         env = dict(base_env)
-        env["WINELOADER"] = wine_cmd
-        env = repair_agent_launch_env(env, wine_cmd)
-        agent64 = _NVDA_EXE if os.path.isfile(_NVDA_EXE) else _AGENT_EXE
-        sock_cmd = [_SOCK_BIN, "--sock", info.sock_path, "--wine", wine_cmd,
+        sock_cmd = [_SOCK_BIN, "--sock", info.sock_path,
                     "--log", debug_log_path()]
-        if os.path.isfile(_AGENT32_EXE):
-            sock_cmd += ["--agent", agent64, "--agent32", _AGENT32_EXE]
-        else:
-            sock_cmd += ["--agent", agent64]
-        if no_spawn:
-            sock_cmd += ["--no-spawn"]
         try:
             # stdout is the supervisor's one-line READY channel; stderr
             # goes to the bridge log alongside the supervisor trace and
-            # the wine/agent stderr the supervisor itself dup2's there.
+            # the agent stderr.
             log_fh = open(debug_log_path(), "ab")
             proc = subprocess.Popen(
                 sock_cmd, env=env,
@@ -1503,23 +1500,21 @@ class WineBridge(Extension):
             )
             log_fh.close()
             self._procs[info.wine_prefix] = proc
-            log.info("WineBridge: launched sock supervisor pid=%s wine=%s no_spawn=%s on %s",
-                     proc.pid, wine_cmd, no_spawn, info.sock_path)
+            log.info("WineBridge: launched sock supervisor pid=%s on %s (service agents only)",
+                     proc.pid, info.sock_path)
         except OSError as error:
-            log.warning("WineBridge: failed to launch supervisor with %s: %s",
-                        wine_cmd, error)
-            _debug_log(f"launch popen-failed wine_cmd={wine_cmd} err={error}")
+            log.warning("WineBridge: failed to launch supervisor: %s", error)
+            _debug_log(f"launch popen-failed err={error}")
             return None
         client = self._wait_agent_ready(info, proc)
         if client is not None:
-            _debug_log(f"launch OK wine_cmd={wine_cmd} no_spawn={no_spawn}")
+            _debug_log(f"launch OK prefix={info.wine_prefix}")
             return client
-        # This wine command did not bring an agent up (wrong wine for the
-        # prefix, missing Steam Runtime libs, service never linked...) — the
-        # supervisor is killed so the caller can try the next candidate.
+        # No service agent linked in time (or the supervisor died): nothing
+        # is spawned — the supervisor is killed so the next attempt starts
+        # with a clean socket.
         _debug_log(
-            f"launch no-response wine_cmd={wine_cmd} no_spawn={no_spawn} "
-            f"supervisor_rc={proc.poll()}"
+            f"launch no-link prefix={info.wine_prefix} supervisor_rc={proc.poll()}"
         )
         self._kill_supervisor(info.wine_prefix)
         return None

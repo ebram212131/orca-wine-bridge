@@ -1,12 +1,17 @@
 """Routing tests for wine-a11y-sock without Wine.
 
-Spawns the real supervisor binary against two fake "agents" (Python scripts
-launched through a fake wine wrapper) and checks the dual-agent contract:
+Runs the real supervisor binary against two fake service agents (Python
+processes that link in over the AF_UNIX socket with the AGENT handshake —
+exactly what the OrcaWineBridge Windows service children do) and checks the
+dual-agent contract:
 
   * both agents receive every request,
   * exactly one response per request id reaches the client,
   * a held null-node answer is overtaken by the other agent's real node,
-  * events from both agents stream through untouched.
+  * events from both agents stream through untouched,
+  * the supervisor exits when the agent links leave (the prefix is closing),
+  * the supervisor NEVER spawns anything: with no agent link it exits
+    cleanly after the grace window instead of spawning a fallback.
 
 Runs anywhere Python 3 runs — no Wine, no X11.
 """
@@ -14,100 +19,115 @@ Runs anywhere Python 3 runs — no Wine, no X11.
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOCK_BIN = os.path.join(ROOT, "extension", "wine_bridge", "wine-a11y-sock")
 
-FAKE_AGENT = textwrap.dedent(
-    """
-    import json, sys, time
+FAKE_AGENT = """
+import json, socket, sys, time
 
-    role = sys.argv[1]
-    focus_delay = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
-
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
+sock_path, role, focus_delay = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall(("AGENT %s fake-1.0\\n" % role).encode())
+buf = b""
+live = True
+while live:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\\n" in buf:
+        line, buf = buf.split(b"\\n", 1)
+        if not line.strip():
             continue
-        msg = json.loads(raw)
-        cmd = msg.get("cmd")
-        rid = msg.get("id")
+        msg = json.loads(line)
+        cmd, rid = msg.get("cmd"), msg.get("id")
         if cmd == "ping":
-            print(json.dumps({"id": rid, "ok": True, "version": "fake-" + role}), flush=True)
+            s.sendall((json.dumps({"id": rid, "ok": True, "version": "fake-" + role}) + "\\n").encode())
         elif cmd == "getFocus":
             if role == "32":
                 time.sleep(focus_delay)
-                print(json.dumps({"id": rid, "ok": True,
-                                  "node": {"name": "node-from-32"}}), flush=True)
+                s.sendall((json.dumps({"id": rid, "ok": True,
+                                       "node": {"name": "node-from-32"}}) + "\\n").encode())
             else:
-                print(json.dumps({"id": rid, "ok": True, "node": None}), flush=True)
+                s.sendall((json.dumps({"id": rid, "ok": True, "node": None}) + "\\n").encode())
         elif cmd == "emit":
-            print(json.dumps({"type": "event", "event": "focus", "src": role}), flush=True)
+            s.sendall((json.dumps({"type": "event", "event": "focus", "src": role}) + "\\n").encode())
         elif cmd == "die":
-            sys.exit(0)
-    """
-)
-
-FAKE_WINE = textwrap.dedent(
-    """
-    #!/bin/sh
-    # Emulates `wine <agent.exe> --stdio`: dispatches on the agent path.
-    agent="$1"
-    shift
-    here=$(dirname "$0")
-    case "$agent" in
-        *64*) exec python3 "$here/fake_agent.py" 64 "$FAKE_DELAY_64" ;;
-        *32*) exec python3 "$here/fake_agent.py" 32 "$FAKE_DELAY_32" ;;
-    esac
-    exit 127
-    """
-)
+            s.close()
+            live = False
+            break
+"""
 
 
 class SockRoutingTests(unittest.TestCase):
+    """Request routing between the Orca client and two linked service agents."""
+
     proc = None
     tmpdir = None
     sock_path = None
+    log_path = None
     cli = None
+    agents = None
 
     @classmethod
     def setUpClass(cls):
         if not os.path.exists(SOCK_BIN):
             raise unittest.SkipTest("wine-a11y-sock not built")
         cls.tmpdir = tempfile.mkdtemp(prefix="sock-routing-")
-        agent = os.path.join(cls.tmpdir, "fake_agent.py")
-        wine = os.path.join(cls.tmpdir, "fake_wine.sh")
-        with open(agent, "w") as fh:
-            fh.write(FAKE_AGENT)
-        with open(wine, "w") as fh:
-            fh.write(FAKE_WINE)
-        os.chmod(wine, os.stat(wine).st_mode | stat.S_IEXEC)
         cls.sock_path = os.path.join(cls.tmpdir, "test.sock")
-        env = dict(os.environ)
-        env["FAKE_DELAY_64"] = "0"
-        # The 32-bit agent answers slowly: the null from the 64-bit one must
-        # be held long enough for the real node to overtake it.
-        env["FAKE_DELAY_32"] = "0.4"
+        cls.log_path = os.path.join(cls.tmpdir, "sup.log")
         cls.proc = subprocess.Popen(
-            [SOCK_BIN, "--sock", cls.sock_path, "--wine", wine,
-             "--agent", os.path.join(cls.tmpdir, "agent64.py"),
-             "--agent32", os.path.join(cls.tmpdir, "agent32.py")],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [SOCK_BIN, "--sock", cls.sock_path, "--log", cls.log_path,
+             "--agent-link-grace-ms", "15000"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         deadline = time.time() + 5
         while time.time() < deadline and not os.path.exists(cls.sock_path):
             time.sleep(0.05)
         assert os.path.exists(cls.sock_path), "supervisor did not create the socket"
+        # Both service agents link in (64 answers immediately, 32 slowly —
+        # the null from the 64-bit one must be held long enough for the real
+        # node to overtake it).
+        cls.agents = []
+        for role, delay in (("64", "0"), ("32", "0.4")):
+            script = os.path.join(cls.tmpdir, "fake_agent_%s.py" % role)
+            with open(script, "w") as fh:
+                fh.write(FAKE_AGENT)
+            p = subprocess.Popen(
+                [sys.executable, script, cls.sock_path, role, delay],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            cls.agents.append(p)
+        ready = cls.proc.stdout.readline()
+        assert b"READY" in ready, f"no READY after agent links: {ready!r}"
+        # READY only marks the FIRST link. Requests fan out to the agents
+        # linked at send time, so every routing test needs BOTH links up:
+        # wait for the supervisor log's two "agent link fd=" entries (the
+        # startup banner also says "agent link", so match the entry prefix).
+        cls._wait_for_agent_links(2)
         cls.cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         cls.cli.settimeout(3.0)
         cls.cli.connect(cls.sock_path)
+
+    @classmethod
+    def _wait_for_agent_links(cls, count, within=5.0):
+        end = time.time() + within
+        while time.time() < end:
+            try:
+                with open(cls.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    if fh.read().count("agent link fd=") >= count:
+                        return
+            except OSError:
+                pass
+            time.sleep(0.05)
+        raise AssertionError(f"only saw fewer than {count} agent links in the supervisor log")
 
     @classmethod
     def tearDownClass(cls):
@@ -116,12 +136,22 @@ class SockRoutingTests(unittest.TestCase):
                 cls.cli.close()
             except OSError:
                 pass
+        if cls.agents:
+            for p in cls.agents:
+                if p.poll() is None:
+                    p.terminate()
         if cls.proc:
-            cls.proc.terminate()
-            try:
-                cls.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                cls.proc.kill()
+            if cls.proc.poll() is None:
+                cls.proc.terminate()
+                try:
+                    cls.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    cls.proc.kill()
+            if cls.proc.stdout:
+                cls.proc.stdout.close()
+        import shutil
+
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
     def send(self, **msg):
         self.cli.sendall((json.dumps(msg) + "\n").encode())
@@ -185,6 +215,91 @@ class SockRoutingTests(unittest.TestCase):
         self.assertEqual(sources, {"64", "32"}, f"expected events from both agents, got {lines}")
         for e in events:
             self.assertNotIn("id", e)
+
+
+class ServiceAgentLeaveTests(unittest.TestCase):
+    """The service agents leave (the prefix is closing): the supervisor must
+    exit on its own, without a client disconnect. Own supervisor and agents
+    so test ordering never breaks the shared-routing setup."""
+
+    def test_supervisor_exits_when_service_agents_leave(self):
+        if not os.path.exists(SOCK_BIN):
+            raise unittest.SkipTest("wine-a11y-sock not built")
+        tmpdir = tempfile.mkdtemp(prefix="sock-leave-")
+        sock_path = os.path.join(tmpdir, "test.sock")
+        try:
+            proc = subprocess.Popen(
+                [SOCK_BIN, "--sock", sock_path, "--agent-link-grace-ms", "15000"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 5
+            while time.time() < deadline and not os.path.exists(sock_path):
+                time.sleep(0.05)
+            agents = []
+            for role in ("64", "32"):
+                script = os.path.join(tmpdir, "fake_agent_%s.py" % role)
+                with open(script, "w") as fh:
+                    fh.write(FAKE_AGENT)
+                agents.append(subprocess.Popen(
+                    [sys.executable, script, sock_path, role, "0"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ))
+            ready = proc.stdout.readline()
+            assert b"READY" in ready, f"no READY after agent links: {ready!r}"
+            # The service agents leave — the prefix is closing.
+            for p in agents:
+                if p.poll() is None:
+                    p.terminate()
+                    p.wait(timeout=3)
+            end = time.time() + 4
+            while time.time() < end and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertIsNotNone(proc.poll(),
+                                 "supervisor did not exit after the service agents left")
+            self.assertEqual(proc.returncode, 0)
+            if proc.stdout:
+                proc.stdout.close()
+        finally:
+            import shutil
+
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class NoSpawnFallbackTests(unittest.TestCase):
+    """The supervisor must NEVER spawn: no agent link is a clean give-up."""
+
+    def setUp(self):
+        if not os.path.exists(SOCK_BIN):
+            raise unittest.SkipTest("wine-a11y-sock not built")
+        self.tmpdir = tempfile.mkdtemp(prefix="sock-nofallback-")
+        self.sock_path = os.path.join(self.tmpdir, "test.sock")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_no_agent_link_exits_within_grace(self):
+        # No AGENT link: after the grace window the supervisor exits with no
+        # READY and no spawn — the extension's readline() just sees EOF.
+        proc = subprocess.Popen(
+            [SOCK_BIN, "--sock", self.sock_path,
+             "--agent-link-grace-ms", "400"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out, _err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(out, b"", f"READY emitted without any agent link: {out!r}")
+        self.assertFalse(os.path.exists(self.sock_path),
+                         "socket file survived the supervisor exit")
+
+    def test_supervisor_refuses_to_run_without_sock(self):
+        proc = subprocess.Popen(
+            [SOCK_BIN], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        _out, err = proc.communicate(timeout=5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"Usage", err)
 
 
 if __name__ == "__main__":

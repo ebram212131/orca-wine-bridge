@@ -6,22 +6,24 @@
  * an AF_UNIX stream socket, and relays newline-delimited JSON in a poll()
  * loop between ONE extension client and up to two agent links.
  *
- * Two ways for an agent to appear:
+ * One way for an agent to appear:
  *
- * 1. Spawned (legacy): the supervisor forks `wine wine-a11y-bridge.exe
- *    --stdio` and `wine wine-a11y-bridge32.exe --stdio` over OS pipes.
+ * Service mode (the only mode): the agent registered itself as a real
+ * Windows service inside the prefix (CreateService, Start=2 — the
+ * rpc-bridge pattern), so the prefix's own services.exe starts it at
+ * wineserver boot, BEFORE any game exists, with the session's own loader
+ * and full environment. The service agent opens its own AF_UNIX connection
+ * and introduces itself with an "AGENT ..." first line; the supervisor
+ * classifies every accepted connection by that first line and treats agent
+ * links as first-class peers (requests fan out to all of them,
+ * responses/events route back by id).
  *
- * 2. Service mode (--no-spawn): the agent registered itself as a real
- *    Windows service inside the prefix (CreateService, Start=2 — the
- *    rpc-bridge pattern), so the prefix's own services.exe starts it at
- *    wineserver boot, BEFORE any game exists, with the session's own
- *    loader and full environment. The service agent opens its own
- *    AF_UNIX connection and introduces itself with an "AGENT ..." first
- *    line; the supervisor classifies every accepted connection by that
- *    first line and treats agent links exactly like spawned children
- *    (requests fan out to all of them, responses/events route back by id).
- *    If no service agent ever shows up, the supervisor falls back to the
- *    legacy spawn after --spawn-fallback-ms (default 15000).
+ * The supervisor NEVER spawns anything — no wine, no agent, no legacy
+ * pipe children, no spawn fallback. The OrcaWineBridge Windows service is
+ * the bridge's one and only starter, exactly the way BlindGameTalk runs
+ * its stand-in. If no agent ever links in within --agent-link-grace-ms
+ * (default 15000) the supervisor exits cleanly, so the extension's single
+ * readline() sees EOF instead of hanging forever.
  *
  * Why two agents: a 64-bit process can neither load a 32-bit hook DLL nor
  * reliably read a 32-bit window's controls under Wine, so each agent serves
@@ -48,15 +50,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_CHILDREN 2
 #define MAX_CONNS 8
 #define LINEBUF_SZ 32768
 #define NULL_HOLD_MS 600
-#define DEFAULT_SPAWN_FALLBACK_MS 15000
+#define DEFAULT_AGENT_LINK_GRACE_MS 15000
 
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_log = NULL;
@@ -88,13 +88,6 @@ static void log_errno(const char *what) {
 static void on_signal(int sig) {
     (void)sig;
     g_stop = 1;
-}
-
-static void set_nonblock(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
 }
 
 static int write_all_nonblock(int fd, const char *buf, size_t len) {
@@ -186,17 +179,6 @@ static int linebuf_feed(LineBuf *lb, const char *data, size_t n,
     return 0;
 }
 
-typedef struct {
-    pid_t pid;
-    int in_fd;  /* supervisor writes request bytes here */
-    int out_fd; /* supervisor reads event/response bytes here */
-    int alive;
-    LineBuf out;
-} Child;
-
-static Child g_children[MAX_CHILDREN];
-static int g_nchildren = 0;
-
 /* Socket-based connections: the extension client (kind 1) and the
  * service-mode agent links (kind 2). Kind 0 means the first line has not
  * arrived yet, so the peer cannot be classified. */
@@ -211,11 +193,17 @@ static Conn g_conns[MAX_CONNS];
 static int g_nconns = 0;
 static int g_client_fd = -1;
 static int g_had_agent = 0;      /* any AGENT link ever classified */
-static int g_no_spawn = 0;       /* --no-spawn: service mode */
-static long g_spawn_fallback_ms = DEFAULT_SPAWN_FALLBACK_MS;
-static int g_fallback_spawned = 0;
-static long long g_no_agent_since = 0;
+static long g_agent_link_grace_ms = DEFAULT_AGENT_LINK_GRACE_MS;
+static long long g_boot_ms = 0;  /* when the supervisor started listening */
 static int g_ready_sent = 0;
+
+/* Live AGENT links: the service agents currently connected. */
+static int any_agent_link(void) {
+    for (int i = 0; i < g_nconns; i++) {
+        if (g_conns[i].kind == 2 && !g_conns[i].dead) return 1;
+    }
+    return 0;
+}
 
 static void emit_ready(void) {
     if (g_ready_sent) return;
@@ -274,15 +262,9 @@ static void compact_conns(void) {
     g_nconns = out;
 }
 
-/* Requests fan out to every agent: spawned children (pipes) and every
- * service-mode AGENT link (sockets). */
+/* Requests fan out to every agent link (the service agents). */
 static void fanout_to_agents(const char *line) {
     size_t len = strlen(line);
-    for (int i = 0; i < g_nchildren; i++) {
-        if (!g_children[i].alive) continue;
-        if (write_all_nonblock(g_children[i].in_fd, line, len) < 0) continue;
-        write_all_nonblock(g_children[i].in_fd, "\n", 1);
-    }
     for (int i = 0; i < g_nconns; i++) {
         if (g_conns[i].kind != 2 || g_conns[i].dead) continue;
         if (write_all_nonblock(g_conns[i].fd, line, len) < 0) continue;
@@ -301,7 +283,7 @@ static void on_client_line(const char *line, void *ctx) {
     fanout_to_agents(line);
 }
 
-static void on_child_line(const char *line, void *ctx) {
+static void on_agent_line(const char *line, void *ctx) {
     (void)ctx;
     /* Same routing rule the client uses: lines carrying an "id" key are
      * responses, everything else is an event. */
@@ -364,160 +346,32 @@ static void conn_line_sink(const char *line, void *ctx) {
     if (c->kind == 1) {
         on_client_line(line, ctx);
     } else {
-        on_child_line(line, ctx);
+        on_agent_line(line, ctx);
     }
 }
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s --sock <path> [--wine <wine_bin>] [--agent <agent64.exe>]"
-            " [--agent32 <agent32.exe>] [--no-spawn] [--spawn-fallback-ms <ms>]"
-            " [--log <file>]\n", prog);
-}
-
-static void spawn_child(const char *wine_bin, const char *agent_exe) {
-    int to_wine[2], from_wine[2];
-    if (pipe2(to_wine, O_CLOEXEC) < 0 || pipe2(from_wine, O_CLOEXEC) < 0) {
-        log_errno("pipe2");
-        perror("wine-a11y-sock: pipe2");
-        return;
-    }
-    pid_t child = fork();
-    if (child < 0) {
-        log_errno("fork");
-        perror("wine-a11y-sock: fork");
-        close(to_wine[0]); close(to_wine[1]);
-        close(from_wine[0]); close(from_wine[1]);
-        return;
-    }
-    if (child == 0) {
-        dup2(to_wine[0], STDIN_FILENO);
-        dup2(from_wine[1], STDOUT_FILENO);
-        /* Agent stderr goes to the bridge log instead of /dev/null — a
-         * wine/agent crash is otherwise invisible on a real desktop. */
-        if (g_log_fd >= 0) {
-            dup2(g_log_fd, STDERR_FILENO);
-        } else {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                dup2(devnull, STDERR_FILENO);
-                close(devnull);
-            }
-        }
-        close(to_wine[0]);
-        close(to_wine[1]);
-        close(from_wine[0]);
-        close(from_wine[1]);
-        char *const child_argv[] = {
-            (char *)wine_bin,
-            (char *)agent_exe,
-            "--stdio",
-            NULL,
-        };
-        log_line("spawn wine=%s agent=%s", wine_bin, agent_exe);
-        execvp(wine_bin, child_argv);
-        /* execvp only returns on failure; the errno explains why. */
-        if (g_log_fd >= 0) {
-            dprintf(g_log_fd, "exec failed wine=%s: %s\n", wine_bin, strerror(errno));
-        }
-        _exit(127);
-    }
-    close(to_wine[0]);
-    close(from_wine[1]);
-
-    log_line("child pid=%d wine=%s agent=%s", (int)child, wine_bin, agent_exe);
-    Child *c = &g_children[g_nchildren++];
-    c->pid = child;
-    c->in_fd = to_wine[1];
-    c->out_fd = from_wine[0];
-    c->alive = 1;
-    c->out.len = 0;
-    set_nonblock(c->in_fd);
-    set_nonblock(c->out_fd);
-}
-
-static void reap_children(void) {
-    for (int i = 0; i < g_nchildren; i++) {
-        Child *c = &g_children[i];
-        if (!c->alive) continue;
-        int st = 0;
-        if (waitpid(c->pid, &st, WNOHANG) == c->pid) {
-            if (WIFEXITED(st)) {
-                log_line("child pid=%d exited rc=%d", (int)c->pid, WEXITSTATUS(st));
-            } else if (WIFSIGNALED(st)) {
-                log_line("child pid=%d killed by signal %d", (int)c->pid, WTERMSIG(st));
-            }
-            c->alive = 0;
-            close(c->in_fd);
-            close(c->out_fd);
-            c->in_fd = -1;
-            c->out_fd = -1;
-        }
-    }
-}
-
-static int any_child_alive(void) {
-    for (int i = 0; i < g_nchildren; i++) {
-        if (g_children[i].alive) return 1;
-    }
-    return 0;
-}
-
-static int any_agent_link(void) {
-    for (int i = 0; i < g_nconns; i++) {
-        if (g_conns[i].kind == 2 && !g_conns[i].dead) return 1;
-    }
-    return 0;
-}
-
-static void kill_children(void) {
-    for (int i = 0; i < g_nchildren; i++) {
-        Child *c = &g_children[i];
-        if (c->pid <= 0) continue;
-        kill(c->pid, SIGTERM);
-    }
-    for (int i = 0; i < g_nchildren; i++) {
-        Child *c = &g_children[i];
-        if (c->pid <= 0) continue;
-        for (int k = 0; k < 15; k++) {
-            int st = 0;
-            if (waitpid(c->pid, &st, WNOHANG) == c->pid) {
-                c->pid = -1;
-                break;
-            }
-            usleep(50000);
-        }
-        if (c->pid > 0) {
-            kill(c->pid, SIGKILL);
-            waitpid(c->pid, NULL, 0);
-            c->pid = -1;
-        }
-    }
+            "Usage: %s --sock <path> [--agent-link-grace-ms <ms>] [--log <file>]\n"
+            "  The supervisor never spawns anything: the OrcaWineBridge Windows\n"
+            "  service inside the prefix is the bridge's one and only starter.\n"
+            "  Service agents link in over AF_UNIX with an AGENT handshake; if\n"
+            "  none links within the grace window the supervisor exits cleanly\n"
+            "  (no spawn fallback).\n", prog);
 }
 
 int main(int argc, char **argv) {
     const char *sock_path = NULL;
-    const char *wine_bin = "wine";
-    const char *agent_exe = NULL;
-    const char *agent32_exe = NULL;
     const char *log_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
-        } else if (strcmp(argv[i], "--wine") == 0 && i + 1 < argc) {
-            wine_bin = argv[++i];
-        } else if (strcmp(argv[i], "--agent") == 0 && i + 1 < argc) {
-            agent_exe = argv[++i];
-        } else if (strcmp(argv[i], "--agent32") == 0 && i + 1 < argc) {
-            agent32_exe = argv[++i];
         } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
-        } else if (strcmp(argv[i], "--no-spawn") == 0) {
-            g_no_spawn = 1;
-        } else if (strcmp(argv[i], "--spawn-fallback-ms") == 0 && i + 1 < argc) {
-            g_spawn_fallback_ms = strtol(argv[++i], NULL, 10);
-            if (g_spawn_fallback_ms < 0) g_spawn_fallback_ms = 0;
+        } else if (strcmp(argv[i], "--agent-link-grace-ms") == 0 && i + 1 < argc) {
+            g_agent_link_grace_ms = strtol(argv[++i], NULL, 10);
+            if (g_agent_link_grace_ms < 0) g_agent_link_grace_ms = 0;
         }
     }
 
@@ -531,13 +385,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!sock_path || (!g_no_spawn && !agent_exe && !agent32_exe)) {
+    if (!sock_path) {
         usage(argv[0]);
         return 1;
     }
-    log_line("supervisor up sock=%s wine=%s agent64=%s agent32=%s no_spawn=%d",
-             sock_path, wine_bin, agent_exe ? agent_exe : "-",
-             agent32_exe ? agent32_exe : "-", g_no_spawn);
+    log_line("supervisor up sock=%s grace_ms=%ld (service agents link in; nothing is spawned)",
+             sock_path, g_agent_link_grace_ms);
 
     struct sockaddr_un addr;
     if (strlen(sock_path) >= sizeof(addr.sun_path)) {
@@ -594,31 +447,17 @@ int main(int argc, char **argv) {
     }
     chmod(sock_path, 0600);
 
-    if (!g_no_spawn) {
-        if (agent_exe) spawn_child(wine_bin, agent_exe);
-        if (agent32_exe) spawn_child(wine_bin, agent32_exe);
-        if (g_nchildren == 0) {
-            log_line("no agent could be spawned; exiting");
-            fprintf(stderr, "wine-a11y-sock: no agent could be spawned\n");
-            close(listen_fd);
-            unlink(sock_path);
-            close(lock_fd);
-            return 1;
-        }
-        /* Legacy mode keeps its old READY semantics: emitted right after the
-         * children are spawned. */
-        emit_ready();
-    } else {
-        /* Service mode: READY waits for the first agent link (or the
-         * fallback spawn), so the extension's single readline() blocks on a
-         * kernel event, never on a timed loop. */
-        log_line("no-spawn: waiting for the OrcaWineBridge service agent link");
-    }
+    /* READY waits for the first agent link, so the extension's single
+     * readline() blocks on a kernel event, never on a timed loop. The
+     * OrcaWineBridge Windows service is the bridge's one and only starter:
+     * no agent ever linking is a clean give-up (EOF to the extension), not
+     * a spawn trigger. */
+    log_line("waiting for the OrcaWineBridge service agent link");
 
-    g_no_agent_since = now_ms();
+    g_boot_ms = now_ms();
 
     while (!g_stop) {
-        struct pollfd pfds[MAX_CONNS + MAX_CHILDREN + 1];
+        struct pollfd pfds[MAX_CONNS + 1];
         nfds_t nfds = 0;
 
         int idx_listen = (int)nfds;
@@ -632,14 +471,6 @@ int main(int argc, char **argv) {
             pfds[nfds++] = (struct pollfd){ .fd = g_conns[i].fd, .events = POLLIN };
         }
 
-        int idx_child[MAX_CHILDREN];
-        for (int i = 0; i < MAX_CHILDREN; i++) idx_child[i] = -1;
-        for (int i = 0; i < g_nchildren; i++) {
-            if (!g_children[i].alive) continue;
-            idx_child[i] = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = g_children[i].out_fd, .events = POLLIN };
-        }
-
         int rc = poll(pfds, nfds, 100);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -650,8 +481,6 @@ int main(int argc, char **argv) {
         if (g_fallback_len > 0 && now_ms() >= g_fallback_deadline) {
             flush_fallback();
         }
-
-        reap_children();
 
         if (pfds[idx_listen].revents & POLLIN) {
             int cli = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -687,60 +516,21 @@ int main(int argc, char **argv) {
             }
         }
 
-        for (int i = 0; i < g_nchildren; i++) {
-            Child *c = &g_children[i];
-            if (!c->alive || idx_child[i] < 0) continue;
-            if (pfds[idx_child[i]].revents & (POLLIN | POLLHUP | POLLERR)) {
-                char buf[16384];
-                ssize_t n = read(c->out_fd, buf, sizeof(buf));
-                if (n > 0) {
-                    if (linebuf_feed(&c->out, buf, (size_t)n, on_child_line, NULL) < 0) {
-                        c->alive = 0;
-                        close(c->in_fd);
-                        close(c->out_fd);
-                        c->in_fd = -1;
-                        c->out_fd = -1;
-                    }
-                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    c->alive = 0;
-                    close(c->in_fd);
-                    close(c->out_fd);
-                    c->in_fd = -1;
-                    c->out_fd = -1;
-                }
+        /* Lifetime rules: the OrcaWineBridge service agent owns this socket.
+         * When its link disappears, the prefix is closing and the supervisor
+         * goes with it. If NO agent ever links within the grace window (the
+         * service is registered but did not start), exit cleanly — the
+         * extension's readline() sees EOF and simply retries on the next
+         * window focus. Nothing is ever spawned here. */
+        if (!any_agent_link()) {
+            if (g_had_agent) {
+                log_line("service agent left; prefix is closing — exiting");
+                break;
             }
-        }
-
-        /* Lifetime rules. Spawned mode: exit when every child is gone.
-         * Service (--no-spawn) mode: the OrcaWineBridge service agent owns
-         * this socket — when its link disappears, the prefix is closing and
-         * the supervisor goes with it. Before any agent ever shows up, a
-         * spawn fallback covers prefixes where the service could not run. */
-        if (g_no_spawn) {
-            int agents = any_agent_link() || any_child_alive();
-            if (!agents) {
-                if (g_had_agent) {
-                    log_line("service agent left; prefix is closing — exiting");
-                    break;
-                }
-                if (now_ms() - g_no_agent_since >= (long long)g_spawn_fallback_ms) {
-                    if (!g_fallback_spawned && agent_exe) {
-                        log_line("no service agent connected; spawning legacy agents");
-                        if (agent_exe) spawn_child(wine_bin, agent_exe);
-                        if (agent32_exe) spawn_child(wine_bin, agent32_exe);
-                        g_fallback_spawned = 1;
-                        emit_ready();
-                    } else {
-                        log_line("no agent ever appeared; exiting");
-                        break;
-                    }
-                }
-            } else {
-                g_no_agent_since = now_ms();
-            }
-        } else {
-            if (!any_child_alive()) {
-                break; /* nothing left to supervise; the socket dies with us */
+            if (now_ms() - g_boot_ms >= (long long)g_agent_link_grace_ms) {
+                log_line("no service agent linked within %ld ms; exiting (nothing spawned)",
+                         g_agent_link_grace_ms);
+                break;
             }
         }
     }
@@ -749,14 +539,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < g_nconns; i++) {
         close(g_conns[i].fd);
     }
-    for (int i = 0; i < g_nchildren; i++) {
-        Child *c = &g_children[i];
-        if (c->in_fd >= 0) close(c->in_fd);
-        if (c->out_fd >= 0) close(c->out_fd);
-    }
     close(listen_fd);
-
-    kill_children();
 
     unlink(sock_path);
     unlink(lock_path);

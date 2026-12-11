@@ -125,10 +125,10 @@ The agent registers itself as a real Windows service inside each Wine prefix it 
 
 - **Install once per prefix**: the first time a prefix is focused, the extension stages the agent binaries into the prefix and runs `wine-a11y-bridge.exe --service-install` inside it (CreateService → `HKLM\System\CurrentControlSet\Services\OrcaWineBridge`, Start = auto). Wine's own `services.exe` then starts the bridge the moment `wineserver` boots — before the game exists, with the session's own loader and full environment, which is exactly what makes Proton behave like plain `.wine`.
 - **One-time prefix shutdown**: after a successful install the extension shuts the whole prefix down once (`wineboot --shutdown`, then `wineserver -k` as enforcement) so wineserver flushes the service registration to `system.reg`. Relaunch the game; every launch afterwards has the service already running. The service registry state is checked by reading `system.reg` directly — a cheap, wine-free, event-driven check on focus, no polling loops.
-- **Direct link instead of stdio**: the service agent connects to the Linux supervisor's AF_UNIX socket itself (an `AGENT <bits> <version>` handshake line classifies the peer on the supervisor side). The supervisor runs with `--no-spawn` and emits its `READY` line when the service agent links in; if no service agent ever connects, a built-in spawn fallback brings the legacy pipe agents up after a grace window, so a broken service can never leave the bridge dead.
+- **Direct link instead of stdio**: the service agent connects to the Linux supervisor's AF_UNIX socket itself (an `AGENT <bits> <version>` handshake line classifies the peer on the supervisor side). The supervisor emits its `READY` line the moment the service agent links in — and it NEVER spawns anything: there is no spawn fallback, no legacy pipe agents, nothing else starts the bridge. The OrcaWineBridge Windows service is the bridge's one and only starter (the same contract as the BlindGameTalk stand-in). If no service agent links within the grace window (the service is registered but did not start), the supervisor exits cleanly, the extension's single `readline()` sees EOF, and the install is simply retried on the next focus event.
 - **Auto-stop when the game closes**: the service agent watches the prefix's process list; when nothing but Wine's own system processes remain, it stops itself — the service exits, `wineserver` exits, and the Proton prefix can shut down cleanly. This is deliberate: a background bridge must never keep a Steam prefix alive after the game is closed.
-- The 64-bit service agent spawns the 32-bit WoW64 sibling itself with the same socket link, so both bitnesses stay hooked under the service model; on a 32-bit-only Wine the 32-bit agent is installed as the service directly.
-- If the service cannot be installed in some prefix (wine command failed, prefix not writable), the launcher falls back to the legacy supervisor-spawn path automatically — the bridge keeps working either way, and the install is retried on the next focus event.
+- The **service process is only a supervisor**, exactly like the BlindGameTalk stand-in's service: `services.exe` starts it outside the interactive session, so the supervisor spawns plain, classic agent children (the exact process a manual run is) marked with `OWB_SVC_CHILD`; each child attaches ITSELF to the interactive desktop (`WinSta0\Default`) before creating any window — the hidden NVDA window (`wxWindowClassNR` / `NVDA`) that Tolk, SRAL and friends probe with `FindWindow`, the message window, the hooks and the UIA client all live where the games run, not on the service desktop. The 64-bit service agent spawns the 32-bit WoW64 sibling from `syswow64` with the same socket link, so both bitnesses stay hooked; on a 32-bit-only Wine the 32-bit agent is installed as the service directly.
+- If the service cannot be installed in some prefix (wine command failed, prefix not writable), the bridge stays down — there is no spawn fallback to mask the failure — and the install is retried on the next focus event.
 
 ## Commands
 
@@ -302,12 +302,12 @@ always the launcher's doing, never the bridge's.
   the moment the module imports — so even if the extension fails to load in
   Orca, the file shows a `wine_bridge module imported` line and any import
   error. It records which PID was focused, whether environ was readable, the
-  derived prefix/loader, each wine command tried in the launch fallback
-  chain, and why any candidate failed (including the supervisor's exit
-  code). The socket supervisor appends its own trace to the same file —
-  every agent spawn, exec failure (`exec failed wine=...`), and wine/agent
-  crash lands there, together with the agents' stderr that used to go to
-  `/dev/null`. Press **Orca+Shift+B** to hear the log path. Set
+  derived prefix/loader, the service install and shutdown runs, and the
+  supervisor launch result. The socket supervisor appends its own trace to
+  the same file — every agent link (`agent link fd=... hello=...`), the
+  grace-window give-up (`no service agent linked ...; exiting`), and the
+  prefix-close exit land there, together with the agents' stderr that used
+  to go to `/dev/null`. Press **Orca+Shift+B** to hear the log path. Set
   `ORCA_WINE_BRIDGE_DEBUG=0` to suppress.
 - **The bridge says nothing for a game.** Make sure the *game* window has
   focus (not the launcher's own window) and that `xprop` is installed — the
