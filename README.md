@@ -119,6 +119,17 @@ Wine's `UiaRaiseNotificationEvent` is a stub that drops events, and Wine has no 
 - Because `prism.dll` imports `uiautomationcore.dll`, the proxy is loaded inside every process that uses Prism — before Prism's own code runs — and patches Wine's `RpcMgmtInqIfIds`/`RpcIfIdVectorFree` stubs for the `NvdaCtlr` endpoint, which is exactly the check Prism (0.18.2+) performs before enabling its NVDA backend. The patch is retried on the proxy's first UIA call too, in case `rpcrt4.dll` was not yet mapped when `DllMain` ran. With the bridge's NVDA Controller RPC server answering, Prism's strings then reach Orca untouched.
 - Deployment is skipped safely when Wine has no `uiautomationcore.dll` to mirror in a directory.
 
+## The bridge as a Windows service in every prefix
+
+The agent registers itself as a real Windows service inside each Wine prefix it is used with — the same mechanism rpc-bridge uses — so the bridge starts BEFORE any game, in every prefix type alike (plain Wine, Steam/Proton, UMU, Bottles, Lutris, CrossOver):
+
+- **Install once per prefix**: the first time a prefix is focused, the extension stages the agent binaries into the prefix and runs `wine-a11y-bridge.exe --service-install` inside it (CreateService → `HKLM\System\CurrentControlSet\Services\OrcaWineBridge`, Start = auto). Wine's own `services.exe` then starts the bridge the moment `wineserver` boots — before the game exists, with the session's own loader and full environment, which is exactly what makes Proton behave like plain `.wine`.
+- **One-time prefix shutdown**: after a successful install the extension shuts the whole prefix down once (`wineboot --shutdown`, then `wineserver -k` as enforcement) so wineserver flushes the service registration to `system.reg`. Relaunch the game; every launch afterwards has the service already running. The service registry state is checked by reading `system.reg` directly — a cheap, wine-free, event-driven check on focus, no polling loops.
+- **Direct link instead of stdio**: the service agent connects to the Linux supervisor's AF_UNIX socket itself (an `AGENT <bits> <version>` handshake line classifies the peer on the supervisor side). The supervisor runs with `--no-spawn` and emits its `READY` line when the service agent links in; if no service agent ever connects, a built-in spawn fallback brings the legacy pipe agents up after a grace window, so a broken service can never leave the bridge dead.
+- **Auto-stop when the game closes**: the service agent watches the prefix's process list; when nothing but Wine's own system processes remain, it stops itself — the service exits, `wineserver` exits, and the Proton prefix can shut down cleanly. This is deliberate: a background bridge must never keep a Steam prefix alive after the game is closed.
+- The 64-bit service agent spawns the 32-bit WoW64 sibling itself with the same socket link, so both bitnesses stay hooked under the service model; on a 32-bit-only Wine the 32-bit agent is installed as the service directly.
+- If the service cannot be installed in some prefix (wine command failed, prefix not writable), the launcher falls back to the legacy supervisor-spawn path automatically — the bridge keeps working either way, and the install is retried on the next focus event.
+
 ## Commands
 
 All commands appear in Orca Preferences → Keybindings under the **Wine Bridge** group. Default bindings (they are left unbound if they conflict with something you use — rebind them in preferences):

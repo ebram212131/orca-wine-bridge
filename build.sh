@@ -128,7 +128,7 @@ EOF
         x86_64-w64-mingw32-gcc "${SYSROOT_64_FLAGS[@]}" -O2 -Wall -Wextra -mwindows -DUNICODE -D_UNICODE \
                 -DBRIDGE_VERSION="\"$ver\"" -I. \
                 "${AGENT_SRCS[@]}" "$AGENT_RPC_S64" -o "$AGENT_BIN" \
-                -lole32 -loleaut32 -loleacc -luuid -luiautomationcore -lrpcrt4 \
+                -lole32 -loleaut32 -loleacc -luuid -luiautomationcore -lrpcrt4 -lws2_32 -ladvapi32 \
                 -Wl,--allow-multiple-definition
         # --allow-multiple-definition: mingw-w64 ships IID_IAccessible in both
         # libuuid.a and liboleacc.a; the values are identical, so either wins.
@@ -150,7 +150,7 @@ EOF
         i686-w64-mingw32-gcc "${SYSROOT_32_FLAGS[@]}" -O2 -Wall -Wextra -mwindows -DUNICODE -D_UNICODE \
                 -DBRIDGE_VERSION="\"$ver\"" -DAGENT_NO_RPC -I. \
                 "${AGENT32_SRCS[@]}" -o "$AGENT32_BIN" \
-                -lole32 -loleaut32 -loleacc -luuid -luiautomationcore -lrpcrt4 \
+                -lole32 -loleaut32 -loleacc -luuid -luiautomationcore -lrpcrt4 -lws2_32 -ladvapi32 \
                 -Wl,--allow-multiple-definition
 
         # Linux AF_UNIX socket supervisor (host gcc: keep any GCC_EXEC_PREFIX
@@ -170,6 +170,7 @@ check_python() {
         python3 tests/test_extension_unit.py
         python3 tests/test_proton_env.py
         python3 tests/test_launcher_env.py
+        python3 tests/test_service_layer.py
         if [[ -x "$SOCK_BIN" ]]; then
                 python3 tests/test_sock_routing.py
         fi

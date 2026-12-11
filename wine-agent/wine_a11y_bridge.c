@@ -19,7 +19,11 @@
  * here, wine-a11y-hook32.dll in the 32-bit build).
  */
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "bridge.h"
+#include <winsvc.h>
+#include <tlhelp32.h>
 
 static HookRingBuffer *g_ring = NULL;
 static HANDLE g_ring_map = NULL;
@@ -28,6 +32,32 @@ static HANDLE g_ctrl_ring_map = NULL;
 
 static HANDLE g_stdin_handle = INVALID_HANDLE_VALUE;
 static HANDLE g_stdout_handle = INVALID_HANDLE_VALUE;
+/* --- Service-mode state ---------------------------------------------------
+ *
+ * --service: the agent was started by the prefix's own services.exe (it is
+ * registered as a real Windows service, rpc-bridge style) and links to the
+ * Linux supervisor by CONNECTING to the AF_UNIX socket itself instead of
+ * talking over stdio pipes. --sock <path> without --service is the same
+ * direct-link mode for the WoW64 sibling the service agent spawns. --stdio
+ * (no --sock) keeps the legacy supervisor-spawned pipe transport. */
+static SOCKET g_sock = INVALID_SOCKET;   /* supervisor link (service modes) */
+static char g_sock_path[1080] = "";      /* Linux AF_UNIX path the supervisor binds */
+static int g_service_mode = 0;           /* started by services.exe */
+static int g_install_requested = 0;      /* --service-install: register and exit */
+static volatile LONG g_service_stop = 0; /* SCM stop / prefix-idle shutdown */
+static SERVICE_STATUS_HANDLE g_svc_handle = 0;
+static SERVICE_STATUS g_svc_status;
+static HANDLE g_agent32_child = NULL;    /* WoW64 sibling spawned by the service */
+/* Service-layer entry points, defined near the end of this file. */
+static DWORD WINAPI sock_client_thread_proc(LPVOID arg);
+static DWORD WINAPI idle_watch_thread_proc(LPVOID arg);
+
+static HANDLE g_inst_mutex = NULL;       /* single-instance mutex (stdio+link modes) */
+static HMODULE g_hook_dll_mod = NULL;    /* wine-a11y-hook[32].dll of this bitness */
+static HHOOK g_menu_hook = NULL;
+static HHOOK g_getmsg_hook = NULL;
+static HWINEVENTHOOK g_event_hook = NULL;
+static HANDLE g_io_thread = NULL;
 static CRITICAL_SECTION g_io_lock;
 IUIAutomation *g_uia = NULL;
 static volatile LONG g_running = 1;
@@ -149,7 +179,23 @@ void append_wbuf(wchar_t *dst, size_t dstChars, const wchar_t *src) {
 static void send_line(const char *line) {
     if (!line) return;
     EnterCriticalSection(&g_io_lock);
-    if (g_stdout_handle != INVALID_HANDLE_VALUE) {
+    if (g_sock != INVALID_SOCKET) {
+        size_t total = strlen(line);
+        size_t sent = 0;
+        int broken = 0;
+        while (sent < total) {
+            int n = send(g_sock, line + sent, (int)(total - sent), 0);
+            if (n <= 0) { broken = 1; break; }
+            sent += (size_t)n;
+        }
+        if (!broken && send(g_sock, "\n", 1, 0) <= 0) {
+            broken = 1;
+        }
+        if (broken) {
+            closesocket(g_sock);
+            g_sock = INVALID_SOCKET;
+        }
+    } else if (g_stdout_handle != INVALID_HANDLE_VALUE) {
         size_t total = strlen(line);
         size_t sent = 0;
         while (sent < total) {
@@ -1073,9 +1119,7 @@ static HMODULE load_own_hook_dll(wchar_t *dll_name) {
     return LoadLibraryW(exe_path);
 }
 
-int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+static int agent_init(void) {
 
 #ifndef _WIN64
     /* A 32-bit-only Wine (no syswow64, e.g. an old pure-32 prefix) has no
@@ -1088,14 +1132,14 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    HANDLE inst_mutex = CreateMutexW(NULL, TRUE, BRIDGE_MUTEX_NAME);
-    if (inst_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    g_inst_mutex = CreateMutexW(NULL, TRUE, BRIDGE_MUTEX_NAME);
+    if (g_inst_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND old_wnd = FindWindowExW(HWND_MESSAGE, NULL, BRIDGE_WND_CLASS, NULL);
         if (old_wnd) {
             PostMessageW(old_wnd, WM_CLOSE, 0, 0);
         }
-        if (WaitForSingleObject(inst_mutex, 2500) != WAIT_OBJECT_0) {
-            CloseHandle(inst_mutex);
+        if (WaitForSingleObject(g_inst_mutex, 2500) != WAIT_OBJECT_0) {
+            CloseHandle(g_inst_mutex);
             return 0;
         }
     }
@@ -1140,26 +1184,23 @@ int main(int argc, char **argv) {
 
     /* In-process hooks for this agent's bitness (64-bit: wine-a11y-hook.dll,
      * 32-bit: wine-a11y-hook32.dll). */
-    HMODULE hook_dll = NULL;
-    HHOOK menu_hook = NULL;
-    HHOOK getmsg_hook = NULL;
 #ifdef _WIN64
-    hook_dll = load_own_hook_dll(L"wine-a11y-hook.dll");
+    g_hook_dll_mod = load_own_hook_dll(L"wine-a11y-hook.dll");
 #else
-    hook_dll = load_own_hook_dll(L"wine-a11y-hook32.dll");
+    g_hook_dll_mod = load_own_hook_dll(L"wine-a11y-hook32.dll");
 #endif
-    if (hook_dll) {
-        HOOKPROC hp = (HOOKPROC)GetProcAddress(hook_dll, "wine_menu_hook_proc");
+    if (g_hook_dll_mod) {
+        HOOKPROC hp = (HOOKPROC)GetProcAddress(g_hook_dll_mod, "wine_menu_hook_proc");
         if (hp) {
-            menu_hook = SetWindowsHookExW(WH_CALLWNDPROC, hp, hook_dll, 0);
+            g_menu_hook = SetWindowsHookExW(WH_CALLWNDPROC, hp, g_hook_dll_mod, 0);
         }
-        HOOKPROC gp = (HOOKPROC)GetProcAddress(hook_dll, "wine_getmsg_hook_proc");
+        HOOKPROC gp = (HOOKPROC)GetProcAddress(g_hook_dll_mod, "wine_getmsg_hook_proc");
         if (gp) {
-            getmsg_hook = SetWindowsHookExW(WH_GETMESSAGE, gp, hook_dll, 0);
+            g_getmsg_hook = SetWindowsHookExW(WH_GETMESSAGE, gp, g_hook_dll_mod, 0);
         }
     }
 
-    HWINEVENTHOOK hook = SetWinEventHook(
+    g_event_hook = SetWinEventHook(
         EVENT_MIN, EVENT_MAX, NULL, win_event_proc,
         0, 0, WINEVENT_OUTOFCONTEXT
     );
@@ -1172,11 +1213,24 @@ int main(int argc, char **argv) {
     start_nvda_rpc_server();
 #endif
 
-    HANDLE io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
-    fprintf(stderr, "wine-a11y-bridge stdio ready (version=%s hook=%p uia=%p)\n",
-            BRIDGE_VERSION, (void *)hook, (void *)g_uia);
+    if (g_sock_path[0] != 0) {
+        g_io_thread = CreateThread(NULL, 0, sock_client_thread_proc, NULL, 0, NULL);
+        if (!g_service_mode) {
+            /* Direct-link sibling: nobody else watches the prefix. */
+            CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
+        }
+    } else {
+        g_stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+        g_stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        g_io_thread = CreateThread(NULL, 0, stdio_thread_proc, NULL, 0, NULL);
+    }
+    fprintf(stderr, "wine-a11y-bridge %s ready (version=%s hook=%p uia=%p)\n",
+            g_sock_path[0] ? "link" : "stdio", BRIDGE_VERSION, (void *)g_event_hook, (void *)g_uia);
     fflush(stderr);
+    return 1;
+}
 
+static void agent_run(void) {
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_CLIENT_CMD && msg.lParam) {
@@ -1188,7 +1242,10 @@ int main(int argc, char **argv) {
             DispatchMessageW(&msg);
         }
     }
+}
 
+/* Teardown shared by the stdio, direct-link and service modes. */
+static void agent_cleanup(void) {
     g_running = 0;
 #ifndef AGENT_NO_RPC
     stop_nvda_rpc_server();
@@ -1199,9 +1256,9 @@ int main(int argc, char **argv) {
     }
     set_screen_reader(FALSE);
     rmem_cleanup_all();
-    if (getmsg_hook) UnhookWindowsHookEx(getmsg_hook);
-    if (menu_hook) UnhookWindowsHookEx(menu_hook);
-    if (hook_dll) FreeLibrary(hook_dll);
+    if (g_getmsg_hook) UnhookWindowsHookEx(g_getmsg_hook);
+    if (g_menu_hook) UnhookWindowsHookEx(g_menu_hook);
+    if (g_hook_dll_mod) FreeLibrary(g_hook_dll_mod);
     if (g_msg_wnd) {
         DestroyWindow(g_msg_wnd);
     }
@@ -1209,14 +1266,409 @@ int main(int argc, char **argv) {
     if (g_ctrl_ring_map) CloseHandle(g_ctrl_ring_map);
     if (g_ring) UnmapViewOfFile(g_ring);
     if (g_ring_map) CloseHandle(g_ring_map);
-    if (hook) UnhookWinEvent(hook);
-    if (io_thread) CloseHandle(io_thread);
+    if (g_event_hook) UnhookWinEvent(g_event_hook);
+    if (g_io_thread) CloseHandle(g_io_thread);
     if (g_uia) IUIAutomation_Release(g_uia);
     CoUninitialize();
     DeleteCriticalSection(&g_io_lock);
-    if (inst_mutex) {
-        ReleaseMutex(inst_mutex);
-        CloseHandle(inst_mutex);
+    if (g_inst_mutex) {
+        ReleaseMutex(g_inst_mutex);
+        CloseHandle(g_inst_mutex);
     }
+}
+
+/* --- Direct supervisor link (service / --sock mode) -----------------------
+ *
+ * The service agent connects to the supervisor's AF_UNIX socket itself and
+ * speaks the same newline-delimited JSON the stdio transport uses, opening
+ * with an "AGENT <bits> <version>" handshake line (the supervisor classifies
+ * peers by that first line). While the link is down the agent keeps serving
+ * in-game clients (hooks, rings, RPC) and retries every 2 seconds until the
+ * supervisor binds the socket — the bridge is therefore up BEFORE the game
+ * and never needs a host-side spawn.
+ */
+
+#ifndef AF_UNIX
+#define AF_UNIX 1
+#endif
+
+struct wab_sockaddr_un {
+    unsigned short sun_family;
+    char sun_path[108];
+};
+
+static const char *link_bits_name(void) {
+#ifdef _WIN64
+    return "64";
+#else
+    return "32";
+#endif
+}
+
+static void post_client_line(const char *line, size_t len) {
+    char *copy = malloc(len + 1);
+    if (!copy) return;
+    memcpy(copy, line, len);
+    copy[len] = '\0';
+    if (!PostThreadMessageW(g_main_tid, WM_CLIENT_CMD, 0, (LPARAM)copy)) {
+        free(copy);
+    }
+}
+
+static DWORD WINAPI sock_client_thread_proc(LPVOID arg) {
+    (void)arg;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        g_running = 0;
+        PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
+        return 0;
+    }
+    char line[4096];
+    size_t pos = 0;
+    BOOL overflow = FALSE;
+    char rbuf[4096];
+    while (g_running && !g_service_stop) {
+        if (g_sock == INVALID_SOCKET) {
+            Sleep(2000);
+            if (!g_running || g_service_stop) break;
+            SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (s == INVALID_SOCKET) continue;
+            struct wab_sockaddr_un su;
+            memset(&su, 0, sizeof(su));
+            su.sun_family = AF_UNIX;
+            strncpy(su.sun_path, g_sock_path, sizeof(su.sun_path) - 1);
+            if (connect(s, (struct sockaddr *)&su, (int)sizeof(su)) != 0) {
+                closesocket(s);
+                continue;
+            }
+            char hs[96];
+            int hn = _snprintf(hs, sizeof(hs), "AGENT %s %s", link_bits_name(), BRIDGE_VERSION);
+            if (hn > 0) {
+                size_t total = (size_t)hn;
+                size_t sent = 0;
+                int ok = 1;
+                while (sent < total) {
+                    int n = send(s, hs + sent, (int)(total - sent), 0);
+                    if (n <= 0) { ok = 0; break; }
+                    sent += (size_t)n;
+                }
+                if (ok && send(s, "\n", 1, 0) <= 0) ok = 0;
+                if (!ok) {
+                    closesocket(s);
+                    continue;
+                }
+            }
+            EnterCriticalSection(&g_io_lock);
+            g_sock = s;
+            LeaveCriticalSection(&g_io_lock);
+            pos = 0;
+            overflow = FALSE;
+            fprintf(stderr, "wine-a11y-bridge: supervisor link up (%s)\n", g_sock_path);
+            fflush(stderr);
+            continue;
+        }
+        int n = recv(g_sock, rbuf, (int)sizeof(rbuf), 0);
+        if (n <= 0) {
+            EnterCriticalSection(&g_io_lock);
+            if (g_sock != INVALID_SOCKET) {
+                closesocket(g_sock);
+                g_sock = INVALID_SOCKET;
+            }
+            LeaveCriticalSection(&g_io_lock);
+            pos = 0;
+            overflow = FALSE;
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            char ch = rbuf[i];
+            if (ch == '\n') {
+                if (!overflow && pos > 0) {
+                    post_client_line(line, pos);
+                }
+                pos = 0;
+                overflow = FALSE;
+            } else if (ch != '\r' && !overflow) {
+                if (pos + 1 < sizeof(line)) {
+                    line[pos++] = ch;
+                } else {
+                    overflow = TRUE;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* --- Windows service plumbing (rpc-bridge pattern) ------------------------
+ *
+ * --service-install registers the running agent executable as an auto-start
+ * service in THIS prefix (CreateService -> HKLM\System\CurrentControlSet\
+ * Services\OrcaWineBridge). The prefix's own services.exe starts it the next
+ * time wineserver boots — before any game process exists, inside the
+ * session's own environment, which is exactly what makes Proton, Bottles,
+ * Lutris and CrossOver prefixes behave like plain .wine. When the last game
+ * in the prefix is gone, the idle watcher stops the service again so the
+ * prefix (and wineserver) can shut down.
+ */
+
+static DWORD WINAPI service_handler_ex(DWORD control, DWORD evtype, LPVOID evdata, LPVOID ctx) {
+    (void)evtype; (void)evdata; (void)ctx;
+    switch (control) {
+        case SERVICE_CONTROL_STOP:
+        case SERVICE_CONTROL_SHUTDOWN:
+            InterlockedExchange(&g_service_stop, 1);
+            g_running = 0;
+            PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
+            if (g_svc_handle) {
+                g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
+                g_svc_status.dwWaitHint = 8000;
+                SetServiceStatus(g_svc_handle, &g_svc_status);
+            }
+            return NO_ERROR;
+        default:
+            return NO_ERROR;
+    }
+}
+
+static void report_svc_state(DWORD state) {
+    if (!g_svc_handle) return;
+    g_svc_status.dwCurrentState = state;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+}
+
+static void spawn_wow64_sibling(void);
+static DWORD WINAPI idle_watch_thread_proc(LPVOID arg);
+
+static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
+    (void)argc; (void)argv;
+    g_svc_handle = RegisterServiceCtrlHandlerExW(L"OrcaWineBridge", service_handler_ex, NULL);
+    if (!g_svc_handle) return;
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwServiceSpecificExitCode = 0;
+    g_svc_status.dwWaitHint = 10000;
+    report_svc_state(SERVICE_START_PENDING);
+    if (!agent_init()) {
+        g_svc_status.dwServiceSpecificExitCode = 1;
+        report_svc_state(SERVICE_STOPPED);
+        return;
+    }
+    spawn_wow64_sibling();
+    CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
+    report_svc_state(SERVICE_RUNNING);
+    agent_run();
+    agent_cleanup();
+    if (g_agent32_child) {
+        TerminateProcess(g_agent32_child, 0);
+        CloseHandle(g_agent32_child);
+        g_agent32_child = NULL;
+    }
+    g_svc_status.dwServiceSpecificExitCode = 0;
+    report_svc_state(SERVICE_STOPPED);
+}
+
+static int service_install(void) {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) {
+        fprintf(stderr, "wine-a11y-bridge: GetModuleFileName failed %lu\n", (unsigned long)GetLastError());
+        fflush(stderr);
+        return 2;
+    }
+    wchar_t sock_w[512];
+    MultiByteToWideChar(CP_UTF8, 0, g_sock_path, -1, sock_w, 512);
+    wchar_t image[2200];
+    _snwprintf(image, 2199, L"\"%s\" --service --sock \"%s\"", exe, sock_w);
+    image[2199] = L'\0';
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        fprintf(stderr, "wine-a11y-bridge: OpenSCManager failed %lu\n", (unsigned long)GetLastError());
+        fflush(stderr);
+        return 2;
+    }
+    SC_HANDLE svc = CreateServiceW(scm, L"OrcaWineBridge",
+                                   L"Orca Wine Accessibility Bridge",
+                                   SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                                   SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                   image, NULL, NULL, NULL, NULL, NULL);
+    if (!svc) {
+        DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        if (err == ERROR_SERVICE_EXISTS) {
+            fprintf(stderr, "wine-a11y-bridge: service already installed\n");
+            fflush(stderr);
+            return 0;
+        }
+        fprintf(stderr, "wine-a11y-bridge: CreateService failed %lu\n", (unsigned long)err);
+        fflush(stderr);
+        return 3;
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service installed (auto start)\n");
+    fflush(stderr);
+    return 0;
+}
+
+/* --- Prefix-idle auto-stop ------------------------------------------------
+ *
+ * The service must NOT keep the prefix alive: when the user closes the game
+ * (Steam or any launcher), wineserver has to exit so the Proton prefix can
+ * shut down. The watcher enumerates the prefix's processes every 5 s; when
+ * nothing but wine's own system processes and the bridge agents remain for
+ * three consecutive scans (after a 60 s boot grace), the service stops and
+ * the agent exits.
+ */
+
+static int exe_in_idle_allowlist(const char *exe) {
+    static const char *const allow[] = {
+        "services.exe", "rpcss.exe", "svchost.exe", "plugplay.exe",
+        "winedevice.exe", "explorer.exe", "conhost.exe", "wineboot.exe",
+        "winecfg.exe", "regsvr32.exe", "msiexec.exe", "winevdm.exe",
+        "cmd.exe", "nvda.exe", "wine-a11y-bridge.exe", "wine-a11y-bridge32.exe",
+        "wineboot-update.exe",
+        NULL,
+    };
+    char lower[260];
+    size_t n = strlen(exe);
+    if (n >= sizeof(lower)) return 0;
+    for (size_t i = 0; i <= n; i++) {
+        char ch = exe[i];
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    for (int i = 0; allow[i]; i++) {
+        if (strcmp(lower, allow[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int idle_non_system_processes(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 1; /* cannot tell — keep running */
+    int others = 0;
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            char name[260];
+            WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, name, (int)sizeof(name), NULL, NULL);
+            if (!exe_in_idle_allowlist(name)) others++;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return others;
+}
+
+static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
+    (void)arg;
+    /* Boot grace: Proton setup, wineboot and launcher first-runs spawn real
+     * processes before the game appears. */
+    Sleep(60000);
+    int quiet = 0;
+    while (g_running && !g_service_stop) {
+        Sleep(5000);
+        if (!g_running || g_service_stop) break;
+        if (idle_non_system_processes() > 0) {
+            quiet = 0;
+            continue;
+        }
+        if (++quiet >= 3) {
+            fprintf(stderr, "wine-a11y-bridge: prefix idle — service stopping so the prefix can close\n");
+            fflush(stderr);
+            InterlockedExchange(&g_service_stop, 1);
+            g_running = 0;
+            PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
+            break;
+        }
+    }
+    return 0;
+}
+
+/* --- WoW64 sibling for the service agent ----------------------------------
+ *
+ * The service runs ONE process (the 64-bit agent, or the 32-bit agent on a
+ * 32-bit-only Wine). Since global hooks are per-bitness, the service agent
+ * spawns the other-bitness build with the same --sock link; the sibling
+ * quits on its own via the same idle watcher.
+ */
+
+static void spawn_wow64_sibling(void) {
+#ifndef _WIN64
+    return;
+#else
+    wchar_t wowdir[MAX_PATH];
+    if (GetSystemWow64DirectoryW(wowdir, MAX_PATH) == 0) return; /* 32-bit-only wine */
+    (void)wowdir;
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
+    /* ...\system32\wine-a11y-bridge.exe -> ...\syswow64\wine-a11y-bridge32.exe */
+    wchar_t *p = exe;
+    wchar_t *sys32 = NULL;
+    while ((p = wcschr(p, L'\\')) != NULL) {
+        if (_wcsnicmp(p, L"\\system32\\", 10) == 0) {
+            sys32 = p;
+            break;
+        }
+        p++;
+    }
+    if (!sys32) return;
+    wchar_t sib[MAX_PATH];
+    size_t head = (size_t)(sys32 - exe);
+    if (head + 64 >= MAX_PATH) return;
+    wmemcpy(sib, exe, head);
+    swprintf(sib + head, MAX_PATH - head, L"syswow64\\wine-a11y-bridge32.exe");
+    wchar_t sock_w[512];
+    MultiByteToWideChar(CP_UTF8, 0, g_sock_path, -1, sock_w, 512);
+    wchar_t cmd[1200];
+    _snwprintf(cmd, 1199, L"\"%s\" --sock \"%s\"", sib, sock_w);
+    cmd[1199] = L'\0';
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(sib, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "wine-a11y-bridge: WoW64 sibling spawn failed %lu\n", (unsigned long)GetLastError());
+        fflush(stderr);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    g_agent32_child = pi.hProcess;
+    fprintf(stderr, "wine-a11y-bridge: WoW64 sibling spawned\n");
+    fflush(stderr);
+#endif
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--service") == 0) {
+            g_service_mode = 1;
+        } else if (strcmp(argv[i], "--service-install") == 0) {
+            g_install_requested = 1;
+        } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+            snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
+        }
+    }
+    if (g_install_requested) {
+        return service_install();
+    }
+    if (g_service_mode) {
+        SERVICE_TABLE_ENTRYW table[2];
+        table[0].lpServiceName = (LPWSTR)L"OrcaWineBridge";
+        table[0].lpServiceProc = service_main;
+        table[1].lpServiceName = NULL;
+        table[1].lpServiceProc = NULL;
+        if (!StartServiceCtrlDispatcherW(table)) {
+            fprintf(stderr, "wine-a11y-bridge: StartServiceCtrlDispatcher failed %lu\n",
+                    (unsigned long)GetLastError());
+            fflush(stderr);
+            return 1;
+        }
+        return 0;
+    }
+    if (!agent_init()) {
+        return 0;
+    }
+    agent_run();
+    agent_cleanup();
     return 0;
 }
