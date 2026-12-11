@@ -31,9 +31,26 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
+
+# Orca's extension loader imports user extensions under a synthetic parent
+# package name ("orca_user_extension.<namespace>"). Newer Orca builds pre-
+# create the parent placeholder in sys.modules via _add_user_extension_package();
+# older builds (e.g. some 51.1 releases) do NOT. Without the placeholder,
+# every relative import (from . import ..., from .module import ...) fails
+# with "No module named 'orca_user_extension'" — the exact load failure users
+# saw. Create the placeholder ourselves if it's missing, so relative imports
+# work on every Orca version.
+if "." in __name__:
+    _parent_pkg = __name__.rsplit(".", 1)[0]
+    if _parent_pkg not in sys.modules:
+        import importlib.machinery
+        import importlib.util
+        _parent_spec = importlib.machinery.ModuleSpec(_parent_pkg, None, is_package=True)
+        sys.modules[_parent_pkg] = importlib.util.module_from_spec(_parent_spec)
 
 from gi.repository import GLib
 
@@ -670,7 +687,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.10.1"
+    VERSION = "0.11.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
