@@ -84,8 +84,7 @@ class SockRoutingTests(unittest.TestCase):
         cls.sock_path = os.path.join(cls.tmpdir, "test.sock")
         cls.log_path = os.path.join(cls.tmpdir, "sup.log")
         cls.proc = subprocess.Popen(
-            [SOCK_BIN, "--sock", cls.sock_path, "--log", cls.log_path,
-             "--agent-link-grace-ms", "15000"],
+            [SOCK_BIN, "--sock", cls.sock_path, "--log", cls.log_path],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         deadline = time.time() + 5
@@ -229,7 +228,7 @@ class ServiceAgentLeaveTests(unittest.TestCase):
         sock_path = os.path.join(tmpdir, "test.sock")
         try:
             proc = subprocess.Popen(
-                [SOCK_BIN, "--sock", sock_path, "--agent-link-grace-ms", "15000"],
+                [SOCK_BIN, "--sock", sock_path],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             deadline = time.time() + 5
@@ -279,17 +278,34 @@ class NoSpawnFallbackTests(unittest.TestCase):
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_no_agent_link_exits_within_grace(self):
-        # No AGENT link: after the grace window the supervisor exits with no
-        # READY and no spawn — the extension's readline() just sees EOF.
+    def test_no_agent_link_waits_event_driven(self):
+        # No AGENT link: the supervisor must NOT give up on a fixed deadline
+        # (the service may not have started yet — the 15 s bug). It keeps
+        # waiting event-driven: still alive after two seconds, socket bound,
+        # no READY emitted. Only a signal ends it (rc 0, socket cleaned up).
         proc = subprocess.Popen(
-            [SOCK_BIN, "--sock", self.sock_path,
-             "--agent-link-grace-ms", "400"],
+            [SOCK_BIN, "--sock", self.sock_path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        out, _err = proc.communicate(timeout=10)
+        try:
+            time.sleep(2.0)
+            self.assertIsNone(proc.poll(),
+                              "supervisor gave up while no agent had linked yet")
+            self.assertTrue(os.path.exists(self.sock_path),
+                            "socket file vanished while the supervisor waits")
+            import select
+            has_output = bool(select.select([proc.stdout], [], [], 0.3)[0])
+            self.assertFalse(
+                has_output and b"READY" in (proc.stdout.read1(16) or b""),
+                "READY emitted without any agent link",
+            )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(out, b"", f"READY emitted without any agent link: {out!r}")
         self.assertFalse(os.path.exists(self.sock_path),
                          "socket file survived the supervisor exit")
 

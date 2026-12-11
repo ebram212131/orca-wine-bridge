@@ -484,6 +484,29 @@ def _service_registered(wine_prefix: str) -> bool:
     return found
 
 
+def _agent_diag_path(wine_prefix: str) -> str | None:
+    """Path of the staged agent's diagnostic log (prefix-local, host-readable).
+
+    The agent appends its transport/link story (socket() error codes,
+    connect attempts, link-ups) to agent-diag.log next to its own exe, so
+    the Linux supervisor — which cannot see inside the wine session — can
+    mirror exactly why a link has or has not happened into the bridge log.
+    The system32 (64-bit) agent is preferred, mirroring _ensure_service's
+    agent choice.
+    """
+    sys32 = os.path.join(wine_prefix, "drive_c", "windows", "system32",
+                         "wine-a11y-bridge.exe")
+    syswow = os.path.join(wine_prefix, "drive_c", "windows", "syswow64",
+                          "wine-a11y-bridge32.exe")
+    if os.path.isfile(sys32):
+        return os.path.join(wine_prefix, "drive_c", "windows", "system32",
+                            "agent-diag.log")
+    if os.path.isfile(syswow):
+        return os.path.join(wine_prefix, "drive_c", "windows", "syswow64",
+                            "agent-diag.log")
+    return None
+
+
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
     """Return (window_id_hex, pid, wm_class) of the active X11/XWayland window via xprop."""
     if not os.environ.get("DISPLAY") or not shutil.which("xprop"):
@@ -1190,8 +1213,14 @@ class WineBridge(Extension):
         if not launch and not self.settings.get("launch-agents", default=True) and not os.path.exists(info.sock_path):
             return None
 
-        # Probe an already-running single-instance bridge on this prefix's .sock file.
-        if os.path.exists(info.sock_path):
+        # Probe an already-running single-instance bridge on this prefix's
+        # .sock file — but never while this session's supervisor is still
+        # pending with its reader attached: the reader owns the connecting
+        # (event-driven, no timeout), and a probe ping against an agent-less
+        # socket would make the supervisor see "client left" and exit.
+        proc_now = self._procs.get(info.wine_prefix)
+        reader_pending = proc_now is not None and proc_now.poll() is None
+        if os.path.exists(info.sock_path) and not reader_pending:
             probe_client = WineBridgeClient(
                 sock_path=info.sock_path,
                 on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
@@ -1262,11 +1291,11 @@ class WineBridge(Extension):
 
         proc = self._procs.get(info.wine_prefix)
         if proc is not None and proc.poll() is None:
-            # Supervisor already running — try to connect before relaunching.
-            client = self._try_connect(info)
-            if client is not None:
-                return client
-            self._kill_supervisor(info.wine_prefix)
+            # This session's supervisor is still pending, its reader thread
+            # attached — the reader owns the connecting; nothing is killed
+            # and nothing is re-probed (the wait is event-driven, with no
+            # deadline to enforce from out here).
+            return None
 
         # --- Windows-service layer (universal prefix auto-start) -------------
         # The agent registers itself as a real Windows service inside the
@@ -1297,15 +1326,16 @@ class WineBridge(Extension):
             )
             _debug_log(f"launch service-state={service_state} prefix={info.wine_prefix}")
             return None
+        self._start_service(info, candidates[0], service_env)
         client = self._launch_supervisor(info, base_env)
         if client is not None:
             return client
-        log.warning(
-            "WineBridge: service agent did not link on %s within the grace window; "
-            "the supervisor exited — will retry on the next window focus",
+        log.info(
+            "WineBridge: supervisor on %s waits for the OrcaWineBridge service agent "
+            "(event-driven, no timeout) — the bridge activates the moment it links in",
             info.sock_path,
         )
-        _debug_log(f"launch no-link prefix={info.wine_prefix}")
+        _debug_log(f"launch pending prefix={info.wine_prefix}")
         return None
 
     def _try_connect(self, info: WineProcessInfo) -> WineBridgeClient | None:
@@ -1326,56 +1356,68 @@ class WineBridge(Extension):
         client.close()
         return None
 
-    def _wait_agent_ready(self, info: WineProcessInfo, proc: subprocess.Popen) -> WineBridgeClient | None:
-        """Event-driven wait for the supervisor to bring an agent up.
+    def _supervisor_reader(self, info: WineProcessInfo, proc: subprocess.Popen) -> None:
+        """Daemon reader for the supervisor's stdout — the event-driven link.
 
-        No timed polling loop: the supervisor writes a single ``READY`` line
-        to stdout once its AF_UNIX socket is bound and the wine/agent
-        children are spawned, and stdout hits EOF when the supervisor leaves
-        (children died instantly — exec failure, missing runtime libs). The
-        ``readline()`` below therefore blocks on a kernel event — socket
-        bound or supervisor gone — and nothing else. Once READY is seen, a
-        version-checked ping (the start request) confirms an agent is
-        actually answering; a silent or outdated agent is treated exactly
-        like a dead supervisor and the caller moves to the next candidate.
+        The supervisor writes a single ``READY`` line the moment the
+        OrcaWineBridge service agent links into its socket, and stdout hits
+        EOF when the supervisor leaves (prefix closing, client gone, or a
+        signal). There is deliberately NO give-up timeout in between: the
+        service may start long after the supervisor does (services.exe
+        brings it up at wineserver boot, the extension starts it explicitly
+        on focus), so this reader simply activates the bridge whenever the
+        link happens — two seconds or two minutes later. The 2 s sleep in
+        the connect loop below is a background retry between attempts, not
+        a deadline: nothing fails on it.
         """
         assert proc.stdout is not None
         try:
             line = proc.stdout.readline()
-        except OSError:
+        except (OSError, ValueError):
             line = b""
         if not line or b"READY" not in line:
             _debug_log(
-                f"connect aborted: supervisor exited rc={proc.poll()}"
+                f"supervisor exited before any agent linked rc={proc.poll()}"
                 f" sock={info.sock_path}"
             )
-            return None
-        client = WineBridgeClient(
-            sock_path=info.sock_path,
-            on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
+            if self._procs.get(info.wine_prefix) is proc:
+                self._procs.pop(info.wine_prefix, None)
+            return
+        log.info(
+            "WineBridge: service agent linked on %s — connecting", info.sock_path
         )
-        try:
-            client.connect(timeout=1.0)
-            resp = client.ping_info(timeout=2.0)
-        except OSError:
-            client.close()
-            return None
-        if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
-            self._clients[info.wine_prefix] = client
-            log.info("WineBridge: connected to agent on %s (version=%s)",
-                     info.sock_path, BRIDGE_VERSION)
-            return client
-        if resp:
-            log.warning(
-                "WineBridge: running agent on %s is outdated (got=%r expected=%s); killing",
-                info.sock_path,
-                resp.get("version"),
-                BRIDGE_VERSION,
+        while proc.poll() is None:
+            if self._clients.get(info.wine_prefix) is not None:
+                return  # a focus-event probe already connected a client
+            client = WineBridgeClient(
+                sock_path=info.sock_path,
+                on_event=lambda msg, p=info.wine_prefix: self._on_wine_event(p, msg),
             )
-            self._kill_outdated_bridge(info.sock_path, client, client.peer_pid())
-        else:
+            try:
+                client.connect(timeout=1.0)
+                resp = client.ping_info(timeout=2.0)
+            except OSError:
+                client.close()
+                time.sleep(2.0)
+                continue
+            if resp and resp.get("ok") and resp.get("version") == BRIDGE_VERSION:
+                self._clients[info.wine_prefix] = client
+                log.info("WineBridge: connected to agent on %s (version=%s)",
+                         info.sock_path, BRIDGE_VERSION)
+                _debug_log(f"launch OK (reader) prefix={info.wine_prefix}")
+                return
+            if resp:
+                log.warning(
+                    "WineBridge: running agent on %s is outdated (got=%r expected=%s); killing",
+                    info.sock_path,
+                    resp.get("version"),
+                    BRIDGE_VERSION,
+                )
+                self._kill_outdated_bridge(info.sock_path, client, client.peer_pid())
+                return
             client.close()
-        return None
+            time.sleep(2.0)
+        _debug_log(f"supervisor gone before the reader connected sock={info.sock_path}")
 
     def _wineserver_for(self, wine_cmd: str) -> str:
         """The wineserver binary belonging to the chosen wine command.
@@ -1437,6 +1479,43 @@ class WineBridge(Extension):
         log.info("WineBridge: OrcaWineBridge service installed in %s", info.wine_prefix)
         return "installed"
 
+    def _start_service(self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]) -> None:
+        """Explicit StartService — the service must not depend on boot timing.
+
+        The user's rule: the supervisor waits for the service agent's LINK,
+        it must never be killed for it; so instead of hoping services.exe
+        gets around to the auto-start service, every focus event that finds
+        no client yet starts the service explicitly. Idempotent: a running
+        service answers ERROR_SERVICE_ALREADY_RUNNING, which the agent
+        reports as success. The 90 s bound below only guards the wine
+        invocation itself, never the link. """
+        if self._clients.get(info.wine_prefix) is not None:
+            return
+        sys32 = os.path.join(info.wine_prefix, "drive_c", "windows", "system32",
+                             "wine-a11y-bridge.exe")
+        syswow = os.path.join(info.wine_prefix, "drive_c", "windows", "syswow64",
+                              "wine-a11y-bridge32.exe")
+        if os.path.isfile(sys32):
+            agent_win_path = "C:\\windows\\system32\\wine-a11y-bridge.exe"
+        elif os.path.isfile(syswow):
+            agent_win_path = "C:\\windows\\syswow64\\wine-a11y-bridge32.exe"
+        else:
+            return
+        cmd = [wine_cmd, agent_win_path, "--service-start"]
+        try:
+            run = subprocess.run(cmd, env=env, capture_output=True, timeout=90)
+        except (OSError, subprocess.SubprocessError) as error:
+            _debug_log(f"service start error prefix={info.wine_prefix} err={error!r}")
+            return
+        err_tail = (run.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        _debug_log(
+            f"service start rc={run.returncode} prefix={info.wine_prefix} out={err_tail!r}"
+        )
+        if run.returncode != 0:
+            log.warning("WineBridge: service start failed in %s (rc=%s)%s",
+                        info.wine_prefix, run.returncode,
+                        f": {err_tail}" if err_tail else "")
+
     def _close_prefix(self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]) -> None:
         """Shut the WHOLE prefix down once so the service registration commits.
 
@@ -1476,19 +1555,29 @@ class WineBridge(Extension):
     def _launch_supervisor(
         self, info: WineProcessInfo, base_env: dict[str, str],
     ) -> WineBridgeClient | None:
-        """Start the Linux supervisor for this prefix and wait for an agent.
+        """Start the Linux supervisor for this prefix — event-driven, no timeout.
 
-        The supervisor never spawns anything (there is no spawn fallback —
-        the Windows service is the only starter): it binds the socket and
-        waits for the OrcaWineBridge service agent's link. Its READY line is
-        emitted the moment an agent links in; stdout hits EOF when the
-        supervisor gives up (no agent within the grace window) or when the
-        prefix is closing, so the extension's single readline() still blocks
-        on a kernel event.
+        The supervisor never spawns anything (the Windows service is the
+        only starter) and NEVER gives up waiting: the service agent may
+        start long after the supervisor does, so the old 15 s grace window
+        — which killed perfectly healthy waits — is gone. This method does
+        not block the focus event either: a daemon reader thread waits for
+        the supervisor's READY line (emitted the moment the service agent
+        links in) and connects the client then; the next window focus picks
+        the connected client up through the cached-client / socket-probe
+        paths. The agent's diagnostic log inside the prefix is mirrored
+        into the bridge log via --diag, so one file answers "why has
+        nothing linked yet".
         """
+        proc = self._procs.get(info.wine_prefix)
+        if proc is not None and proc.poll() is None:
+            return None  # already up, reader already attached
         env = dict(base_env)
         sock_cmd = [_SOCK_BIN, "--sock", info.sock_path,
                     "--log", debug_log_path()]
+        diag = _agent_diag_path(info.wine_prefix)
+        if diag:
+            sock_cmd += ["--diag", diag]
         try:
             # stdout is the supervisor's one-line READY channel; stderr
             # goes to the bridge log alongside the supervisor trace and
@@ -1500,23 +1589,17 @@ class WineBridge(Extension):
             )
             log_fh.close()
             self._procs[info.wine_prefix] = proc
-            log.info("WineBridge: launched sock supervisor pid=%s on %s (service agents only)",
+            log.info("WineBridge: launched sock supervisor pid=%s on %s "
+                     "(event-driven wait for the service agent, no timeout)",
                      proc.pid, info.sock_path)
         except OSError as error:
             log.warning("WineBridge: failed to launch supervisor: %s", error)
             _debug_log(f"launch popen-failed err={error}")
             return None
-        client = self._wait_agent_ready(info, proc)
-        if client is not None:
-            _debug_log(f"launch OK prefix={info.wine_prefix}")
-            return client
-        # No service agent linked in time (or the supervisor died): nothing
-        # is spawned — the supervisor is killed so the next attempt starts
-        # with a clean socket.
-        _debug_log(
-            f"launch no-link prefix={info.wine_prefix} supervisor_rc={proc.poll()}"
+        reader = threading.Thread(
+            target=self._supervisor_reader, args=(info, proc), daemon=True,
         )
-        self._kill_supervisor(info.wine_prefix)
+        reader.start()
         return None
 
     def _kill_supervisor(self, prefix: str) -> None:

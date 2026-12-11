@@ -21,9 +21,19 @@
  * The supervisor NEVER spawns anything — no wine, no agent, no legacy
  * pipe children, no spawn fallback. The OrcaWineBridge Windows service is
  * the bridge's one and only starter, exactly the way BlindGameTalk runs
- * its stand-in. If no agent ever links in within --agent-link-grace-ms
- * (default 15000) the supervisor exits cleanly, so the extension's single
- * readline() sees EOF instead of hanging forever.
+ * its stand-in.
+ *
+ * Event-driven lifetime, no timeouts (user requirement): the supervisor
+ * waits INDEFINITELY for the service agent's link, because the agent may
+ * start long after the supervisor does — services.exe brings the bridge
+ * up at wineserver boot, and the extension explicitly starts the service
+ * on the next window focus, so there is no fixed moment the link must
+ * have arrived by. The only exits are real events: the agent linked and
+ * then left (the prefix is closing), a client linked and then left before
+ * any agent ever appeared (that extension reader is gone), or SIGTERM/
+ * SIGINT. While it waits it mirrors the service agent's diagnostic log
+ * (--diag file, written by the agent inside the prefix) into its own log,
+ * so one file shows exactly why a link has not happened yet.
  *
  * Why two agents: a 64-bit process can neither load a 32-bit hook DLL nor
  * reliably read a 32-bit window's controls under Wine, so each agent serves
@@ -56,7 +66,7 @@
 #define MAX_CONNS 8
 #define LINEBUF_SZ 32768
 #define NULL_HOLD_MS 600
-#define DEFAULT_AGENT_LINK_GRACE_MS 15000
+#define DIAG_POLL_MS 2000
 
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_log = NULL;
@@ -83,6 +93,28 @@ static void log_line(const char *fmt, ...) {
 
 static void log_errno(const char *what) {
     log_line("%s failed: %s", what, strerror(errno));
+}
+
+/* Mirrors the service agent's diagnostic log into the supervisor log while
+ * the supervisor waits for the link: the agent appends its own lines (mode,
+ * transport choice, connect errors) inside the prefix, and this side copies
+ * every new line over, so one log answers "why has nothing linked?". */
+static void mirror_diag(const char *diag_path, long long *offset) {
+    if (!diag_path || !g_log) return;
+    FILE *fh = fopen(diag_path, "r");
+    if (!fh) return;
+    char line[512];
+    long long pos = 0;
+    while (fgets(line, sizeof(line), fh)) {
+        size_t len = strlen(line);
+        pos += (long long)len;
+        if (pos <= *offset) continue; /* already mirrored */
+        size_t l = strlen(line);
+        while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = 0;
+        if (l > 0) log_line("agent-diag: %s", line);
+    }
+    fclose(fh);
+    *offset = pos;
 }
 
 static void on_signal(int sig) {
@@ -193,14 +225,22 @@ static Conn g_conns[MAX_CONNS];
 static int g_nconns = 0;
 static int g_client_fd = -1;
 static int g_had_agent = 0;      /* any AGENT link ever classified */
-static long g_agent_link_grace_ms = DEFAULT_AGENT_LINK_GRACE_MS;
-static long long g_boot_ms = 0;  /* when the supervisor started listening */
+static int g_had_client = 0;     /* any extension client ever classified */
+static long long g_last_diag_ms = 0; /* last diagnostic-log mirror poll */
 static int g_ready_sent = 0;
 
 /* Live AGENT links: the service agents currently connected. */
 static int any_agent_link(void) {
     for (int i = 0; i < g_nconns; i++) {
         if (g_conns[i].kind == 2 && !g_conns[i].dead) return 1;
+    }
+    return 0;
+}
+
+/* Live extension clients (kind 1). */
+static int any_client_link(void) {
+    for (int i = 0; i < g_nconns; i++) {
+        if (g_conns[i].kind == 1 && !g_conns[i].dead) return 1;
     }
     return 0;
 }
@@ -319,6 +359,7 @@ static void classify_conn(Conn *c, const char *first_line) {
         return;
     }
     c->kind = 1;
+    g_had_client = 1;
     log_line("client link fd=%d", c->fd);
     if (g_client_fd >= 0 && g_client_fd != c->fd) {
         /* One client at a time: the newest Orca wins, the old one goes. */
@@ -352,26 +393,28 @@ static void conn_line_sink(const char *line, void *ctx) {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s --sock <path> [--agent-link-grace-ms <ms>] [--log <file>]\n"
+            "Usage: %s --sock <path> [--log <file>] [--diag <file>]\n"
             "  The supervisor never spawns anything: the OrcaWineBridge Windows\n"
             "  service inside the prefix is the bridge's one and only starter.\n"
-            "  Service agents link in over AF_UNIX with an AGENT handshake; if\n"
-            "  none links within the grace window the supervisor exits cleanly\n"
-            "  (no spawn fallback).\n", prog);
+            "  Service agents link in over AF_UNIX with an AGENT handshake.\n"
+            "  The wait for the first agent link has NO timeout — it ends only\n"
+            "  when an agent links and later leaves (prefix closing), a client\n"
+            "  leaves without any agent ever linking, or a signal arrives.\n"
+            "  --diag mirrors the agent's diagnostic log into --log while waiting.\n", prog);
 }
 
 int main(int argc, char **argv) {
     const char *sock_path = NULL;
     const char *log_path = NULL;
+    const char *diag_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
-        } else if (strcmp(argv[i], "--agent-link-grace-ms") == 0 && i + 1 < argc) {
-            g_agent_link_grace_ms = strtol(argv[++i], NULL, 10);
-            if (g_agent_link_grace_ms < 0) g_agent_link_grace_ms = 0;
+        } else if (strcmp(argv[i], "--diag") == 0 && i + 1 < argc) {
+            diag_path = argv[++i];
         }
     }
 
@@ -389,8 +432,8 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
     }
-    log_line("supervisor up sock=%s grace_ms=%ld (service agents link in; nothing is spawned)",
-             sock_path, g_agent_link_grace_ms);
+    log_line("supervisor up sock=%s (event-driven wait — no timeout; service agents link in; nothing is spawned)",
+             sock_path);
 
     struct sockaddr_un addr;
     if (strlen(sock_path) >= sizeof(addr.sun_path)) {
@@ -447,14 +490,18 @@ int main(int argc, char **argv) {
     }
     chmod(sock_path, 0600);
 
-    /* READY waits for the first agent link, so the extension's single
-     * readline() blocks on a kernel event, never on a timed loop. The
-     * OrcaWineBridge Windows service is the bridge's one and only starter:
-     * no agent ever linking is a clean give-up (EOF to the extension), not
-     * a spawn trigger. */
-    log_line("waiting for the OrcaWineBridge service agent link");
+    /* READY waits for the first agent link, so the extension's reader
+     * blocks on a kernel event, never on a timed loop. The wait itself has
+     * NO timeout: the service may start long after this supervisor does
+     * (the service is started by services.exe at wineserver boot, or
+     * explicitly by the extension on the next window focus), so a fixed
+     * grace window would wrongly kill a perfectly healthy wait — that was
+     * the 15 s bug. Exits are events only: agent left (prefix closing),
+     * client left with no agent ever linked (its reader is gone), or a
+     * signal. */
+    log_line("waiting for the OrcaWineBridge service agent link (no timeout)");
 
-    g_boot_ms = now_ms();
+    long long diag_offset = 0;
 
     while (!g_stop) {
         struct pollfd pfds[MAX_CONNS + 1];
@@ -480,6 +527,13 @@ int main(int argc, char **argv) {
         /* Retire the held null-node answer once its grace window closes. */
         if (g_fallback_len > 0 && now_ms() >= g_fallback_deadline) {
             flush_fallback();
+        }
+
+        /* While the link has not happened yet, keep mirroring the service
+         * agent's diagnostic log (written inside the prefix) into ours. */
+        if (!g_had_agent && diag_path && now_ms() - g_last_diag_ms >= DIAG_POLL_MS) {
+            g_last_diag_ms = now_ms();
+            mirror_diag(diag_path, &diag_offset);
         }
 
         if (pfds[idx_listen].revents & POLLIN) {
@@ -516,20 +570,20 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Lifetime rules: the OrcaWineBridge service agent owns this socket.
-         * When its link disappears, the prefix is closing and the supervisor
-         * goes with it. If NO agent ever links within the grace window (the
-         * service is registered but did not start), exit cleanly — the
-         * extension's readline() sees EOF and simply retries on the next
-         * window focus. Nothing is ever spawned here. */
+        /* Lifetime rules (all event-driven — there is deliberately no
+         * grace timeout): the OrcaWineBridge service agent owns this
+         * socket, so when its link disappears the prefix is closing and the
+         * supervisor goes with it. A client that leaves before any agent
+         * ever linked means the extension reader that owned this wait is
+         * gone. No agent yet and no client at all is a perfectly healthy
+         * state — the service simply has not linked yet; keep waiting. */
         if (!any_agent_link()) {
             if (g_had_agent) {
                 log_line("service agent left; prefix is closing — exiting");
                 break;
             }
-            if (now_ms() - g_boot_ms >= (long long)g_agent_link_grace_ms) {
-                log_line("no service agent linked within %ld ms; exiting (nothing spawned)",
-                         g_agent_link_grace_ms);
+            if (g_had_client && !any_client_link()) {
+                log_line("client left before any service agent linked — exiting");
                 break;
             }
         }

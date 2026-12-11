@@ -906,7 +906,7 @@ class ProcExeLoaderTests(unittest.TestCase):
 
 
 class AgentReadyWaitTests(unittest.TestCase):
-    """_wait_agent_ready: event-driven READY handshake, no timed polling."""
+    """_supervisor_reader: event-driven READY handshake, no deadline."""
 
     def _ext(self) -> WineBridge:
         ext = WineBridge.__new__(WineBridge)
@@ -915,35 +915,46 @@ class AgentReadyWaitTests(unittest.TestCase):
         ext._procs = {}
         return ext
 
-    def test_supervisor_exit_without_ready_fails_fast(self):
-        import io
-        from types import SimpleNamespace
-
+    def _info(self, prefix: str) -> WineProcessInfo:
         from wine_bridge.wine_env import sock_for_prefix
 
-        ext = self._ext()
-        info = WineProcessInfo(
-            pid=0, wine_prefix="/tmp/pfx", display=None, wayland_display=None,
-            wine_bin="wine", sock_path=sock_for_prefix("/tmp/pfx"),
-        )
-        proc = SimpleNamespace(stdout=io.BytesIO(b""), poll=lambda: 1)
-        self.assertIsNone(ext._wait_agent_ready(info, proc))
-
-    def test_ready_without_agent_answer_returns_none(self):
-        """READY seen but no agent behind the socket -> not connected."""
-        import io
-        from types import SimpleNamespace
-
-        from wine_bridge.wine_env import sock_for_prefix
-
-        ext = self._ext()
-        prefix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-pfx")
-        info = WineProcessInfo(
+        return WineProcessInfo(
             pid=0, wine_prefix=prefix, display=None, wayland_display=None,
             wine_bin="wine", sock_path=sock_for_prefix(prefix),
         )
-        proc = SimpleNamespace(stdout=io.BytesIO(b"READY\n"), poll=lambda: None)
-        self.assertIsNone(ext._wait_agent_ready(info, proc))
+
+    def test_supervisor_exit_without_ready_pops_the_proc(self):
+        import io
+        from types import SimpleNamespace
+
+        ext = self._ext()
+        info = self._info("/tmp/pfx-reader-eof")
+        proc = SimpleNamespace(stdout=io.BytesIO(b""), poll=lambda: 1)
+        ext._procs[info.wine_prefix] = proc
+        ext._supervisor_reader(info, proc)
+        self.assertEqual(ext._clients, {})
+        self.assertNotIn(info.wine_prefix, ext._procs)
+
+    def test_ready_without_agent_answer_stays_pending_not_fatal(self):
+        """READY seen but nothing answers yet: the reader keeps waiting —
+        nothing is stored, nothing fails; it simply retries until the
+        supervisor exits (event-driven, no deadline)."""
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ext = self._ext()
+        prefix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-pfx")
+        info = self._info(prefix)
+        polls = {"n": 0}
+
+        def poll():
+            polls["n"] += 1
+            return None if polls["n"] <= 1 else 1
+
+        proc = SimpleNamespace(stdout=io.BytesIO(b"READY\n"), poll=poll)
+        with patch("time.sleep", lambda _s: None):
+            ext._supervisor_reader(info, proc)
         self.assertEqual(ext._clients, {})
 
 

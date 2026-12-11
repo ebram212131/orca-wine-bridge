@@ -9,10 +9,12 @@ Two layers are covered without Wine:
   all against stub Orca/gi modules.
 * The Linux supervisor's service-only mode: a fake agent links in with
   the ``AGENT`` handshake, receives requests and streams events; the
-  supervisor dies with the service agent; and when no service agent ever
-  links in, the supervisor exits cleanly after the grace window — there
-  is NO spawn fallback, the OrcaWineBridge Windows service is the bridge's
-  one and only starter (the BlindGameTalk contract).
+  supervisor dies with the service agent; and when no service agent has
+  linked yet the supervisor waits EVENT-DRIVEN with no deadline (the
+  service may not have started when the supervisor comes up) — only a
+  client leaving, an agent leaving, or a signal ends it. There is NO
+  spawn fallback: the OrcaWineBridge Windows service is the bridge's one
+  and only starter (the BlindGameTalk contract).
 
 Runs anywhere Python 3 runs — no Wine, no X11, no desktop.
 """
@@ -295,8 +297,8 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         self._prime()
         wine_bridge._SERVICE_CACHE[os.path.realpath(self.prefix)] = True
         info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
-        orig_wait = wine_bridge.WineBridge._wait_agent_ready
-        wine_bridge.WineBridge._wait_agent_ready = lambda self_, info_, proc_: None
+        orig_reader = wine_bridge.WineBridge._supervisor_reader
+        wine_bridge.WineBridge._supervisor_reader = lambda self_, info_, proc_: None
         try:
             result = self.ext._ensure_client(info, launch=True)
             self.assertIsNone(result)
@@ -310,9 +312,15 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
             self.assertTrue(all(flag not in sup[0] for flag in
                                 ("--no-spawn", "--wine", "--agent", "--agent32")),
                             f"supervisor still carries spawn plumbing: {sup[0]}")
+            # The service is started explicitly before the wait (never left
+            # to services.exe boot timing), and the launch carries the diag
+            # mirror path so the wait is diagnosable from one log.
+            self.assertEqual(len(self._runs_with("--service-start")), 1,
+                             f"runs: {self.runs}")
             self.assertEqual(self._runs_with("wineboot"), [])
+            self.assertIn("--diag", sup[0])
         finally:
-            wine_bridge.WineBridge._wait_agent_ready = orig_wait
+            wine_bridge.WineBridge._supervisor_reader = orig_reader
 
     def test_failed_service_keeps_bridge_down(self):
         self._prime()
@@ -413,7 +421,7 @@ class ServiceSockE2ETests(unittest.TestCase):
         return None
 
     def test_agent_link_handshake_routing_and_exit(self):
-        self._start(["--agent-link-grace-ms", "8000"])
+        self._start([])
         # A fake service agent links in first (like the real one does).
         ag = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         ag.settimeout(3.0)
@@ -443,23 +451,39 @@ class ServiceSockE2ETests(unittest.TestCase):
         self.assertIsNotNone(rc, "supervisor did not exit after the service agent left")
         cli.close()
 
-    def test_no_agent_ever_linking_exits_cleanly_without_ready(self):
-        self._start(["--agent-link-grace-ms", "300"])
-        # No AGENT link: after the grace window the supervisor gives up on
-        # its own — nothing is spawned, READY never arrives, and the
-        # extension's readline() sees a clean EOF.
-        rc = self._wait_proc_exit(within=5.0)
-        self.assertIsNotNone(rc, "supervisor did not exit within the grace window")
-        out = self.proc.stdout.read() or b""
-        self.assertNotIn(b"READY", out, f"READY without an agent link: {out!r}")
+    def test_no_agent_link_is_an_event_driven_wait_never_a_deadline(self):
+        self._start([])
+        # No AGENT link: the supervisor waits INDEFINITELY (the service may
+        # not have started at all when the supervisor comes up — the 15 s
+        # bug). It must still be alive after two seconds, with the wait
+        # logged; no READY, nothing spawned.
+        time.sleep(2.0)
+        self.assertIsNone(self.proc.poll(),
+                          "supervisor gave up while no agent had linked yet")
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
             log = fh.read()
-        self.assertIn("no service agent linked", log)
-        # The give-up is a clean exit: socket files are cleaned up.
-        self.assertFalse(os.path.exists(self.sock_path), "socket left behind on give-up")
+        self.assertIn("waiting for the OrcaWineBridge service agent link (no timeout)", log)
+        import select
+        has_output = bool(select.select([self.proc.stdout], [], [], 0.3)[0])
+        out = (self.proc.stdout.read1(16) or b"") if has_output else b""
+        self.assertNotIn(b"READY", out, f"READY without an agent link: {out!r}")
+        # The only event-driven exit before any agent links: its client
+        # leaving (the extension reader that owned the wait is gone).
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        # The extension client always speaks right after connecting (a ping);
+        # a client that then leaves before any agent ever linked is the
+        # event-driven exit signal for the supervisor.
+        cli.sendall(b'{"id":1,"cmd":"ping"}\n')
+        cli.close()
+        rc = self._wait_proc_exit()
+        self.assertIsNotNone(rc, "supervisor did not exit after its client left")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.sock_path), "socket left behind on exit")
 
     def test_client_may_connect_before_the_agent_links(self):
-        self._start(["--agent-link-grace-ms", "3000"])
+        self._start([])
         # The extension connects first and waits for READY; the service
         # agent links in afterwards — the real Proton boot order.
         cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -482,12 +506,11 @@ class ServiceSockE2ETests(unittest.TestCase):
         cli.close()
 
     def test_second_supervisor_is_refused_on_same_socket(self):
-        self._start(["--agent-link-grace-ms", "8000"])
+        self._start([])
         # The flock arbitration: a second supervisor for the same socket
         # loses the lock and exits at once (rc=2) — while the first one
         # keeps serving.
-        b_cmd = [SOCK_BIN, "--sock", self.sock_path,
-                 "--agent-link-grace-ms", "8000"]
+        b_cmd = [SOCK_BIN, "--sock", self.sock_path]
         b_proc = subprocess.Popen(b_cmd, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL)
         try:
