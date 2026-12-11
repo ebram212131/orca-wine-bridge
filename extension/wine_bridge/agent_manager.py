@@ -155,14 +155,22 @@ class AgentManager:
                 prefix = a.get("prefix", "")
                 sock = a.get("socket_path", "")
                 pid = a.get("supervisor_pid", 0)
-                launcher = a.get("launcher", "")
                 rec = window_db.get_record(prefix)
-                name = (rec.friendly_name if rec else "") or a.get("friendly_name", "") or os.path.basename(prefix) or prefix
+                # Show ONLY the friendly name in the list — no prefix path, no
+                # pid, no launcher, no last-seen. Fall back to the captured
+                # window title, then the prefix basename, only when no friendly
+                # name has been set yet (so an unnamed agent is still
+                # distinguishable, but a renamed one shows just its name).
+                if rec and rec.friendly_name:
+                    name = rec.friendly_name
+                elif rec and rec.window_name:
+                    name = rec.window_name
+                elif a.get("friendly_name"):
+                    name = a["friendly_name"]
+                else:
+                    name = os.path.basename(prefix) or prefix
                 check = Gtk.CheckButton()
-                title = f"{name}  ({launcher or 'Wine'})\n{prefix}"
-                if pid:
-                    title += f"  [pid {pid}]"
-                check.set_label(title)
+                check.set_label(name)
                 check.connect("toggled", lambda *_: self._update_sensitivity())
                 row = Gtk.ListBoxRow()
                 row.set_activatable(False)

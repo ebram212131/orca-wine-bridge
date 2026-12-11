@@ -670,7 +670,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.10.0"
+    VERSION = "0.10.1"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -756,18 +756,21 @@ class WineBridge(Extension):
                 "open_agent_manager",
                 self.open_agent_manager,
                 self.GROUP_LABEL,
-                "Opens the Agent Manager window: lists every running bridge agent, "
-                "rename the single selected one, or close selected / all agents",
-                desktop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
-                laptop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                "Opens the Agent Manager window (Insert+Ctrl+Shift+W): lists every "
+                "running bridge agent, rename the single selected one, or close "
+                "selected / all agents",
+                desktop_keybinding=keybindings.KeyBinding(
+                    "w", keybindings.ORCA_SHIFT_MODIFIER_MASK | keybindings.CTRL_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding(
+                    "w", keybindings.ORCA_SHIFT_MODIFIER_MASK | keybindings.CTRL_MODIFIER_MASK),
             ),
             KeyboardCommand(
                 "toggle_wine_bridge",
                 self.toggle_bridge,
                 self.GROUP_LABEL,
                 "Starts the bridge agent inside the focused Wine prefix on demand, or stops the bridge when it is already connected or no Wine window is focused",
-                desktop_keybinding=keybindings.KeyBinding("t", keybindings.ORCA_SHIFT_MODIFIER_MASK),
-                laptop_keybinding=keybindings.KeyBinding("t", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                desktop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
+                laptop_keybinding=keybindings.KeyBinding("w", keybindings.ORCA_SHIFT_MODIFIER_MASK),
             ),
             KeyboardCommand(
                 "report_wine_bridge_status",
@@ -788,7 +791,7 @@ class WineBridge(Extension):
         ]
 
     def open_agent_manager(self) -> bool:
-        """Orca+Shift+W: open the Agent Manager window.
+        """Insert+Ctrl+Shift+W: open the Agent Manager window.
 
         Launches ``agent_manager.py`` as a separate GTK subprocess (the Orca
         extension API has no general GUI of its own). The manager reads the
@@ -823,7 +826,7 @@ class WineBridge(Extension):
         return True
 
     def toggle_bridge(self) -> bool:
-        """Orca+Shift+T: simply toggle the whole bridge on and off.
+        """Orca+Shift+W: simply toggle the whole bridge on and off.
 
         Launching agents is never done here: the watcher only launches an
         agent when a Wine window is focused, so launching always happens
