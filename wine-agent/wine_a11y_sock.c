@@ -250,6 +250,10 @@ static void spawn_child(const char *agent_exe) {
         perror("wine-a11y-sock: pipe2");
         return;
     }
+    /* Log the spawn from the PARENT, BEFORE the fork: a post-fork child
+     * write races with the parent's next lines and the caller's log reads
+     * (and with execvp), so it could land late or never. */
+    log_line("spawn wine=%s agent=%s", g_wine_bin, agent_exe);
     pid_t child = fork();
     if (child < 0) {
         log_errno("fork");
@@ -282,7 +286,6 @@ static void spawn_child(const char *agent_exe) {
             (char *)"--stdio",
             NULL,
         };
-        log_line("spawn wine=%s agent=%s", g_wine_bin, agent_exe);
         execvp(g_wine_bin, child_argv);
         /* execvp only returns on failure; the errno explains why. */
         if (g_log_fd >= 0) {
