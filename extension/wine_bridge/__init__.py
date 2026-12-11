@@ -170,8 +170,8 @@ def _deploy_controller_dlls(
                 _force_copy(src, dst)
                 if "wine-sapi-tts" in dst:
                     sapi_updated = True
-        except OSError:
-            pass
+        except OSError as err:
+            _debug_log(f"deploy: copy FAILED {os.path.basename(dst)}: {err!r}")
 
     # Drop files older releases deployed and nothing uses any more: the
     # per-bitness SAPI names (their registration pointed at the 64-bit file,
@@ -238,72 +238,24 @@ def _is_uia_proxy(path: str) -> bool:
 def _deploy_uia_proxy_dlls(
     wine_prefix: str, wine_bin: str = "wine", prefix_env: dict[str, str] | None = None
 ) -> None:
-    """Install the UIA notification backend (uiautomationcore proxy) into the prefix.
+    """No-op — UIA notifications are handled by the in-process hook, not a DLL.
 
-    ``prefix_env`` is the Wine/Proton-relevant environment captured from the
-    focused process; the DllOverride ``reg add`` then runs with Proton's wine
-    and WINEDLLPATH/WINESERVER so it targets the right prefix.
-
-    Port of the BlindGameTalk install layout: Wine's own uiautomationcore.dll
-    is kept beside the proxy as wine_bridge_realuia.dll (the proxy forwards
-    every call it does not intercept there), the proxy takes its place, and
-    the override "native,builtin" makes Wine prefer the proxy but still fall
-    back to the builtin should the native load ever fail. Programs that use
-    Prism import uiautomationcore.dll, so the proxy lands inside their
-    process — exactly where the notification events are raised — and hands
-    their text to the bridge. Skipped safely when Wine has no
-    uiautomationcore.dll to mirror.
+    The global WH_GETMESSAGE hook DLL (wine-a11y-hook[32].dll) is loaded into
+    every GUI process in the prefix by the agent, and it patches the three
+    UIA notification exports of the builtin uiautomationcore.dll IN MEMORY
+    (overwriting their prologue with a jump to the bridge's handler) — see
+    uia_patch_apply() in wine_a11y_hook.c. That intercepts
+    UiaRaiseNotificationEvent / UiaRaiseAutomationEvent /
+    UiaClientsAreListening and routes them to the bridge's control ring
+    WITHOUT replacing uiautomationcore.dll, WITHOUT copying any DLL to the
+    prefix, and WITHOUT any DllOverride. This avoids the PermissionError
+    that Proton prefixes raise when their read-only/symlinked system32 files
+    are overwritten, and it works in every prefix (Wine, Proton, CrossOver,
+    Bottles, ...) regardless of how the launcher manages DLL overrides.
     """
-    staged = False
-    proxy_in_place = False  # True once our proxy is the uiautomationcore.dll
-    for src, dirname in ((_UIA64_DLL, "system32"), (_UIA32_DLL, "syswow64")):
-        if not os.path.isfile(src):
-            continue
-        sys_dir = os.path.join(wine_prefix, "drive_c", "windows", dirname)
-        if not os.path.isdir(sys_dir):
-            continue
-        cur = os.path.join(sys_dir, "uiautomationcore.dll")
-        real = os.path.join(sys_dir, "wine_bridge_realuia.dll")
-        if os.path.isfile(cur):
-            if _is_uia_proxy(cur):
-                proxy_in_place = True  # ours already; realuia beside it holds the original
-            else:
-                # Keep Wine's implementation as the forwarding target.
-                try:
-                    if not os.path.exists(real) or os.path.getsize(real) != os.path.getsize(cur):
-                        _force_copy(cur, real)
-                except OSError:
-                    continue
-        elif not os.path.isfile(real):
-            continue  # wine has no uiautomationcore.dll here; leave the builtin alone
-        try:
-            if (not os.path.exists(cur) or os.path.getsize(cur) != os.path.getsize(src)
-                    or not _is_uia_proxy(cur)):
-                _force_copy(src, cur)
-                staged = True
-                proxy_in_place = True
-        except OSError as err:
-            _debug_log(f"uia deploy: copy FAILED {dirname}: {err!r}")
     _debug_log(
-        f"uia deploy: prefix={wine_prefix} staged={staged} proxy_in_place={proxy_in_place} "
-        f"wine_bin={wine_bin}"
-    )
-    # No DllOverride is written. The global WH_GETMESSAGE hook DLL
-    # (wine-a11y-hook[32].dll) is loaded into every GUI process in the prefix
-    # by the agent, and it patches the three UIA notification exports of the
-    # builtin uiautomationcore.dll IN MEMORY (overwriting their prologue with
-    # a jump to the bridge's handler) — see uia_patch_apply() in
-    # wine_a11y_hook.c. That intercepts UiaRaiseNotificationEvent /
-    # UiaRaiseAutomationEvent / UiaClientsAreListening and routes them to the
-    # bridge's control ring WITHOUT replacing uiautomationcore.dll and WITHOUT
-    # any DllOverride, so it works in every prefix (Wine, Proton, CrossOver,
-    # Bottles, ...) regardless of how the launcher manages DLL overrides or
-    # whether it wipes them on prefix update. The proxy DLL is still staged
-    # into system32 as a dormant fallback but is never loaded (no override),
-    # so the builtin — patched in-process by the hook — is what runs.
-    _debug_log(
-        "uia deploy: no DllOverride written — the in-process hook patches UIA "
-        "directly (works in every prefix, no override needed)"
+        f"uia deploy: skipped — in-process hook patches UIA in RAM, "
+        f"no DLL copy needed (prefix={wine_prefix})"
     )
 
 
@@ -710,7 +662,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.11.1"
+    VERSION = "0.11.2"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
