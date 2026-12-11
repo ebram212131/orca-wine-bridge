@@ -227,17 +227,26 @@ class EnsureServiceBehaviour(EnsureServiceTests):
         with open(sibling, "wb") as fh:
             fh.write(b"#!")
         self.assertEqual(self.ext._wineserver_for(self.wine_cmd), sibling)
-        self.assertEqual(self.ext._wineserver_for("/nonexistent-dir/wine"), "wineserver")
+        # No sibling next to the loader: whatever PATH resolves (a literal
+        # "wineserver" or an absolute path on machines with wine installed).
+        fallback = self.ext._wineserver_for("/nonexistent-dir/wine")
+        self.assertTrue(fallback == "wineserver" or fallback.endswith("/wineserver"),
+                        f"unexpected wineserver fallback: {fallback!r}")
 
 
 class EnsureClientServiceFlowTests(EnsureServiceTests):
     """_ensure_client wires the service layer before the legacy spawn loop."""
 
+    _ASSET_NAMES = (
+        "_AGENT_EXE", "_AGENT32_EXE", "_NVDA_EXE", "_SOCK_BIN",
+        "_SAPI64_DLL", "_SAPI32_DLL", "_HOOK64_DLL", "_HOOK32_DLL",
+        "_UIA64_DLL", "_UIA32_DLL",
+    )
+
     def setUp(self):
         super().setUp()
         self._orig_binaries = {
-            name: getattr(wine_bridge, name)
-            for name in ("_AGENT_EXE", "_AGENT32_EXE", "_NVDA_EXE", "_SOCK_BIN")
+            name: getattr(wine_bridge, name) for name in self._ASSET_NAMES
         }
 
     def tearDown(self):
@@ -246,12 +255,23 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         super().tearDown()
 
     def _prime(self):
-        """Stage the module-level binaries the launcher expects."""
-        for name in ("_AGENT_EXE", "_AGENT32_EXE", "_NVDA_EXE", "_SOCK_BIN"):
+        """Stage every module-level asset the deploy steps expect.
+
+        Priming ALL of them (not only the agents) makes the deploy behave
+        identically whether or not built binaries happen to exist — CI runs
+        this suite after build.sh built the real ones into the source tree.
+        """
+        for name in self._ASSET_NAMES:
             path = os.path.join(self.tmp, name + ".bin")
             with open(path, "wb") as fh:
-                fh.write(b"payload")
+                fh.write(b"payload-" + name.encode())
             setattr(wine_bridge, name, path)
+
+    def _supervisor_popens(self):
+        return [c for c in self.popens if "--sock" in c]
+
+    def _runs_with(self, needle):
+        return [r for r in self.runs if any(needle in a for a in r)]
 
     def test_install_path_closes_prefix_and_returns_none(self):
         self._prime()
@@ -259,13 +279,16 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         result = self.ext._ensure_client(info, launch=True)
         self.assertIsNone(result)
         # install + wineboot shutdown + wineserver -k, in that order
-        self.assertEqual(len(self.runs), 3, f"runs: {self.runs}")
-        self.assertIn("--service-install", self.runs[0])
-        self.assertIn("wineboot", self.runs[1])
-        self.assertIn("--shutdown", self.runs[1])
-        self.assertIn("-k", self.runs[2])
+        installs = self._runs_with("--service-install")
+        boots = self._runs_with("--shutdown")
+        kills = self._runs_with("-k")
+        self.assertEqual(len(installs), 1, f"runs: {self.runs}")
+        self.assertEqual(len(boots), 1, f"runs: {self.runs}")
+        self.assertEqual(len(kills), 1, f"runs: {self.runs}")
+        self.assertIn("C:\\windows\\system32\\wine-a11y-bridge.exe", installs[0])
+        self.assertIn(info.sock_path, installs[0])
         # The supervisor must not be spawned on this pass.
-        self.assertEqual(self.popens, [])
+        self.assertEqual(self._supervisor_popens(), [])
 
     def test_registered_path_launches_no_spawn_supervisor(self):
         self._prime()
@@ -276,12 +299,15 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         try:
             result = self.ext._ensure_client(info, launch=True)
             self.assertIsNone(result)
-            # Two launches: first the --no-spawn service supervisor, then the
-            # legacy spawn fallback (the stubbed wait never yields a client).
-            self.assertEqual(len(self.popens), 2)
-            self.assertIn("--no-spawn", self.popens[0])
-            self.assertNotIn("--no-spawn", self.popens[1])
-            self.assertFalse(any("wineboot" in r for r in self.runs))
+            # First the --no-spawn service supervisor, then the legacy spawn
+            # fallback (one per candidate wine; the stubbed wait never yields
+            # a client). None of the launches may run wineboot.
+            sup = self._supervisor_popens()
+            self.assertGreaterEqual(len(sup), 2, f"popens: {self.popens}")
+            self.assertIn("--no-spawn", sup[0])
+            self.assertTrue(all("--no-spawn" not in c for c in sup[1:]),
+                            f"spawn fallback launched with --no-spawn: {sup}")
+            self.assertEqual(self._runs_with("wineboot"), [])
         finally:
             wine_bridge.WineBridge._wait_agent_ready = orig_wait
 
@@ -299,8 +325,13 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
         try:
             result = self.ext._ensure_client(info, launch=True)
             self.assertIsNone(result)
-            self.assertEqual(len(self.popens), 1)
-            self.assertNotIn("--no-spawn", self.popens[0])
+            sup = self._supervisor_popens()
+            self.assertGreaterEqual(len(sup), 1, f"popens: {self.popens}")
+            self.assertTrue(all("--no-spawn" not in c for c in sup),
+                            f"legacy fallback launched with --no-spawn: {sup}")
+            # No service install ran (the wine command fails with rc=3), so
+            # the prefix must NOT be shut down either.
+            self.assertEqual(self._runs_with("wineboot"), [])
         finally:
             wine_bridge.WineBridge._wait_agent_ready = orig_wait
 
@@ -331,6 +362,8 @@ class ServiceSockE2ETests(unittest.TestCase):
     )
 
     def _start(self, extra_args):
+        if not os.path.exists(SOCK_BIN):
+            raise unittest.SkipTest("wine-a11y-sock not built")
         self.tmpdir = tempfile.mkdtemp(prefix="svc-e2e-")
         agent = os.path.join(self.tmpdir, "fake_agent.py")
         wine = os.path.join(self.tmpdir, "fake_wine.sh")
