@@ -48,7 +48,6 @@ static char g_sock_path[1080] = "";      /* Linux AF_UNIX path the supervisor bi
 static int g_service_mode = 0;           /* started by services.exe */
 static int g_install_requested = 0;      /* --service-install: register and exit */
 static int g_remove_requested = 0;       /* --service-remove: stop and delete */
-static int g_start_requested = 0;        /* --service-start: explicit StartService */
 static int g_svc_child = 0;              /* OWB_SVC_CHILD: plain agent under the service */
 static volatile LONG g_service_stop = 0; /* SCM stop / prefix-idle shutdown */
 static SERVICE_STATUS_HANDLE g_svc_handle = 0;
@@ -1712,7 +1711,9 @@ static DWORD WINAPI sock_client_thread_proc(LPVOID arg) {
  * deletes it again. The prefix's own services.exe starts the service the
  * next time wineserver boots — before any game process exists — which is
  * exactly what makes Proton, Bottles, Lutris and CrossOver prefixes behave
- * like plain .wine.
+ * like plain .wine. The service is started ONLY by services.exe auto-start
+ * (Start=2): there is no manual-start path anywhere, and the supervisor's
+ * event-driven wait absorbs whatever boot timing services.exe chooses.
  *
  * The service process is ONLY the supervisor, exactly the way BlindGameTalk
  * runs its NVDA stand-in (BGT_SVC_CHILD): services.exe starts it outside
@@ -2033,52 +2034,6 @@ static int service_install(void) {
     return 0;
 }
 
-/* --service-start: explicit StartService (idempotent). The extension runs
- * this on every window focus while no agent is linked yet, so the bridge
- * never depends on services.exe boot timing — the service is genuinely
- * started before the supervisor's wait matters. */
-static int service_start(void) {
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm) {
-        diag_log("service-start: OpenSCManager failed %lu", (unsigned long)GetLastError());
-        fprintf(stderr, "wine-a11y-bridge: OpenSCManager failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return 2;
-    }
-    SC_HANDLE svc = OpenServiceW(scm, L"OrcaWineBridge", SERVICE_START);
-    if (!svc) {
-        diag_log("service-start: OrcaWineBridge not installed");
-        fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service not installed\n");
-        fflush(stderr);
-        CloseServiceHandle(scm);
-        return 2;
-    }
-    if (!StartServiceW(svc, 0, NULL)) {
-        DWORD err = GetLastError();
-        if (err == ERROR_SERVICE_ALREADY_RUNNING) {
-            diag_log("service-start: already running");
-            fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service already running\n");
-            fflush(stderr);
-        } else {
-            diag_log("service-start: StartService failed %lu", (unsigned long)err);
-            fprintf(stderr, "wine-a11y-bridge: StartService failed %lu\n",
-                    (unsigned long)err);
-            fflush(stderr);
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            return 3;
-        }
-    } else {
-        diag_log("service-start: started");
-        fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service started\n");
-        fflush(stderr);
-    }
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return 0;
-}
-
 /* --service-remove: stop (best effort) and delete the service. */
 static int service_remove(void) {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
@@ -2236,8 +2191,6 @@ int main(int argc, char **argv) {
             g_service_mode = 1;
         } else if (strcmp(argv[i], "--service-install") == 0) {
             g_install_requested = 1;
-        } else if (strcmp(argv[i], "--service-start") == 0) {
-            g_start_requested = 1;
         } else if (strcmp(argv[i], "--service-remove") == 0) {
             g_remove_requested = 1;
         } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
@@ -2248,10 +2201,6 @@ int main(int argc, char **argv) {
     if (g_install_requested) {
         diag_log("service-install invoked (sock=%s)", g_sock_path);
         return service_install();
-    }
-    if (g_start_requested) {
-        diag_log("service-start invoked");
-        return service_start();
     }
     if (g_remove_requested) {
         diag_log("service-remove invoked");

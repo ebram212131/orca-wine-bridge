@@ -312,10 +312,11 @@ class EnsureClientServiceFlowTests(EnsureServiceTests):
             self.assertTrue(all(flag not in sup[0] for flag in
                                 ("--no-spawn", "--wine", "--agent", "--agent32")),
                             f"supervisor still carries spawn plumbing: {sup[0]}")
-            # The service is started explicitly before the wait (never left
-            # to services.exe boot timing), and the launch carries the diag
-            # mirror path so the wait is diagnosable from one log.
-            self.assertEqual(len(self._runs_with("--service-start")), 1,
+            # No manual start anywhere: services.exe auto-starts the service
+            # at wineserver boot (Start=2), and the event-driven link absorbs
+            # whatever boot timing it chooses. The launch still carries the
+            # diag mirror path so the wait is diagnosable from one log.
+            self.assertEqual(self._runs_with("--service-start"), [],
                              f"runs: {self.runs}")
             self.assertEqual(self._runs_with("wineboot"), [])
             self.assertIn("--diag", sup[0])

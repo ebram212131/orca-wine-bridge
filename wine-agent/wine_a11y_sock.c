@@ -26,8 +26,8 @@
  * Event-driven lifetime, no timeouts (user requirement): the supervisor
  * waits INDEFINITELY for the service agent's link, because the agent may
  * start long after the supervisor does — services.exe brings the bridge
- * up at wineserver boot, and the extension explicitly starts the service
- * on the next window focus, so there is no fixed moment the link must
+ * up at wineserver boot (the service is auto-start, Start=2; nothing
+ * ever starts it manually), so there is no fixed moment the link must
  * have arrived by. The only exits are real events: the agent linked and
  * then left (the prefix is closing), a client linked and then left before
  * any agent ever appeared (that extension reader is gone), or SIGTERM/
@@ -493,10 +493,9 @@ int main(int argc, char **argv) {
     /* READY waits for the first agent link, so the extension's reader
      * blocks on a kernel event, never on a timed loop. The wait itself has
      * NO timeout: the service may start long after this supervisor does
-     * (the service is started by services.exe at wineserver boot, or
-     * explicitly by the extension on the next window focus), so a fixed
-     * grace window would wrongly kill a perfectly healthy wait — that was
-     * the 15 s bug. Exits are events only: agent left (prefix closing),
+     * (services.exe auto-starts it at wineserver boot — Start=2, nothing
+     * ever starts it manually), so a fixed grace window would wrongly kill
+     * a perfectly healthy wait — that was the 15 s bug. Exits are events only: agent left (prefix closing),
      * client left with no agent ever linked (its reader is gone), or a
      * signal. */
     log_line("waiting for the OrcaWineBridge service agent link (no timeout)");

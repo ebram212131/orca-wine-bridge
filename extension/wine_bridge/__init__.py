@@ -1326,7 +1326,6 @@ class WineBridge(Extension):
             )
             _debug_log(f"launch service-state={service_state} prefix={info.wine_prefix}")
             return None
-        self._start_service(info, candidates[0], service_env)
         client = self._launch_supervisor(info, base_env)
         if client is not None:
             return client
@@ -1363,9 +1362,9 @@ class WineBridge(Extension):
         OrcaWineBridge service agent links into its socket, and stdout hits
         EOF when the supervisor leaves (prefix closing, client gone, or a
         signal). There is deliberately NO give-up timeout in between: the
-        service may start long after the supervisor does (services.exe
-        brings it up at wineserver boot, the extension starts it explicitly
-        on focus), so this reader simply activates the bridge whenever the
+        service may start long before or after the supervisor does
+        (services.exe auto-starts it at wineserver boot — nothing starts it
+        manually), so this reader simply activates the bridge whenever the
         link happens — two seconds or two minutes later. The 2 s sleep in
         the connect loop below is a background retry between attempts, not
         a deadline: nothing fails on it.
@@ -1478,43 +1477,6 @@ class WineBridge(Extension):
         _SERVICE_CACHE[os.path.realpath(info.wine_prefix)] = True
         log.info("WineBridge: OrcaWineBridge service installed in %s", info.wine_prefix)
         return "installed"
-
-    def _start_service(self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]) -> None:
-        """Explicit StartService — the service must not depend on boot timing.
-
-        The user's rule: the supervisor waits for the service agent's LINK,
-        it must never be killed for it; so instead of hoping services.exe
-        gets around to the auto-start service, every focus event that finds
-        no client yet starts the service explicitly. Idempotent: a running
-        service answers ERROR_SERVICE_ALREADY_RUNNING, which the agent
-        reports as success. The 90 s bound below only guards the wine
-        invocation itself, never the link. """
-        if self._clients.get(info.wine_prefix) is not None:
-            return
-        sys32 = os.path.join(info.wine_prefix, "drive_c", "windows", "system32",
-                             "wine-a11y-bridge.exe")
-        syswow = os.path.join(info.wine_prefix, "drive_c", "windows", "syswow64",
-                              "wine-a11y-bridge32.exe")
-        if os.path.isfile(sys32):
-            agent_win_path = "C:\\windows\\system32\\wine-a11y-bridge.exe"
-        elif os.path.isfile(syswow):
-            agent_win_path = "C:\\windows\\syswow64\\wine-a11y-bridge32.exe"
-        else:
-            return
-        cmd = [wine_cmd, agent_win_path, "--service-start"]
-        try:
-            run = subprocess.run(cmd, env=env, capture_output=True, timeout=90)
-        except (OSError, subprocess.SubprocessError) as error:
-            _debug_log(f"service start error prefix={info.wine_prefix} err={error!r}")
-            return
-        err_tail = (run.stderr or b"").decode("utf-8", "replace").strip()[-200:]
-        _debug_log(
-            f"service start rc={run.returncode} prefix={info.wine_prefix} out={err_tail!r}"
-        )
-        if run.returncode != 0:
-            log.warning("WineBridge: service start failed in %s (rc=%s)%s",
-                        info.wine_prefix, run.returncode,
-                        f": {err_tail}" if err_tail else "")
 
     def _close_prefix(self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]) -> None:
         """Shut the WHOLE prefix down once so the service registration commits.
