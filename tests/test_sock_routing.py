@@ -2,23 +2,20 @@
 
 Runs the real supervisor binary against a fake wine launcher: the
 supervisor spawns the "agents" itself as stdio pipe children (`wine
-<agent>.exe --stdio` — the v0.9 transport), the moment the OrcaWineBridge
-service's announcement flag appears. The fake wine runs a Python stdio
-speaker instead of a PE binary, one child per --agent path (the 32-bit
-path keyes the "32" role). Checked contract:
+<agent>.exe --stdio` — the v0.9 transport) IMMEDIATELY after its socket
+is bound — no service, no flag, nothing to wait for, so the bridge is up
+before the game. The fake wine runs a Python stdio speaker instead of a
+PE binary, one child per --agent path (the 32-bit path keyes the "32"
+role). Checked contract:
 
-  * the agents are spawned only when the service flag appears (the
-    service's message) — never from a socket link,
+  * the agents spawn immediately on start — never from a socket link,
   * both agents receive every request over their stdin pipes,
   * exactly one response per request id reaches the client,
   * a held null-node answer is overtaken by the other agent's real node,
   * events from both agents stream through untouched,
   * all children dying (wineserver shut the prefix down) ends the
-    supervisor, and so does the service flag disappearing (the service's
-    idle watcher stopped it — prefix closing),
-  * with no service flag the supervisor waits EVENT-DRIVEN with no
-    deadline (the service may not have started when the supervisor comes
-    up) — only a client leaving, a spawn, or a signal ends that wait.
+    supervisor — the only exit besides a signal; a client connecting or
+    leaving never ends it.
 
 Runs anywhere Python 3 runs — no Wine, no X11.
 """
@@ -101,7 +98,6 @@ class SockRoutingTests(unittest.TestCase):
     tmpdir = None
     sock_path = None
     log_path = None
-    flag_path = None
     cli = None
 
     @classmethod
@@ -111,19 +107,15 @@ class SockRoutingTests(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp(prefix="sock-routing-")
         cls.sock_path = os.path.join(cls.tmpdir, "test.sock")
         cls.log_path = os.path.join(cls.tmpdir, "sup.log")
-        cls.flag_path = os.path.join(cls.tmpdir, "orca-bridge-svc.flag")
         agent_script = os.path.join(cls.tmpdir, "fake_agent_stdio.py")
         wine_script = os.path.join(cls.tmpdir, "fake_wine.py")
         _write_script(agent_script, FAKE_AGENT_STDIO)
         _write_script(wine_script, FAKE_WINE, executable=True)
         env = dict(os.environ, FAKE_AGENT_SCRIPT=agent_script)
-        # The service flag is already there (the service auto-started at
-        # wineserver boot long before this supervisor): the agents spawn on
-        # the very first event-loop round.
-        _write_script(cls.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
+        # No service, no flag: the agents spawn on the very first moments
+        # of the supervisor's life, right after the socket is bound.
         cls.proc = subprocess.Popen(
             [SOCK_BIN, "--sock", cls.sock_path, "--log", cls.log_path,
-             "--svc-flag", cls.flag_path,
              "--wine", wine_script,
              "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe",
              "--agent32", "C:\\windows\\syswow64\\wine-a11y-bridge32.exe"],
@@ -134,7 +126,7 @@ class SockRoutingTests(unittest.TestCase):
             time.sleep(0.05)
         assert os.path.exists(cls.sock_path), "supervisor did not create the socket"
         ready = cls.proc.stdout.readline()
-        assert b"READY" in ready, f"no READY after the service flag spawn: {ready!r}"
+        assert b"READY" in ready, f"no READY after the immediate spawn: {ready!r}"
         # READY marks the spawn. Requests fan out to the children alive at
         # send time, so every routing test needs BOTH children up: wait for
         # the supervisor log's two "child pid=" entries.
@@ -241,22 +233,19 @@ class SockRoutingTests(unittest.TestCase):
 
 
 class PrefixClosingTests(unittest.TestCase):
-    """Both prefix-closing signals end the supervisor without a client
-    disconnect: every child dying (wineserver shutdown) and the service
-    flag disappearing (the service's idle watcher stopped the service)."""
+    """The prefix-closing signal ends the supervisor without a client
+    disconnect: every child dying (wineserver shutdown — or the agents'
+    own prefix-idle watcher after the last game went away)."""
 
-    def _start_with_flag(self, tmpdir):
+    def _start(self, tmpdir):
         sock_path = os.path.join(tmpdir, "test.sock")
-        flag_path = os.path.join(tmpdir, "orca-bridge-svc.flag")
         agent_script = os.path.join(tmpdir, "fake_agent_stdio.py")
         wine_script = os.path.join(tmpdir, "fake_wine.py")
         _write_script(agent_script, FAKE_AGENT_STDIO)
         _write_script(wine_script, FAKE_WINE, executable=True)
-        _write_script(flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
         env = dict(os.environ, FAKE_AGENT_SCRIPT=agent_script)
         proc = subprocess.Popen(
             [SOCK_BIN, "--sock", sock_path, "--log", os.path.join(tmpdir, "sup.log"),
-             "--svc-flag", flag_path,
              "--wine", wine_script,
              "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
@@ -265,15 +254,15 @@ class PrefixClosingTests(unittest.TestCase):
         while time.time() < deadline and not os.path.exists(sock_path):
             time.sleep(0.05)
         ready = proc.stdout.readline()
-        assert b"READY" in ready, f"no READY after the spawn: {ready!r}"
-        return proc, sock_path, flag_path
+        assert b"READY" in ready, f"no READY after the immediate spawn: {ready!r}"
+        return proc, sock_path
 
     def test_all_children_dying_ends_the_supervisor(self):
         if not os.path.exists(SOCK_BIN):
             raise unittest.SkipTest("wine-a11y-sock not built")
         tmpdir = tempfile.mkdtemp(prefix="sock-leave-")
         try:
-            proc, sock_path, flag_path = self._start_with_flag(tmpdir)
+            proc, sock_path = self._start(tmpdir)
             # The child exits on the "die" command (wineserver killed the
             # prefix): with no children left, the supervisor must exit on
             # its own, without a client disconnect.
@@ -295,45 +284,16 @@ class PrefixClosingTests(unittest.TestCase):
 
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    def test_service_flag_disappearing_ends_the_supervisor(self):
-        if not os.path.exists(SOCK_BIN):
-            raise unittest.SkipTest("wine-a11y-sock not built")
-        tmpdir = tempfile.mkdtemp(prefix="sock-flaggone-")
-        try:
-            proc, sock_path, flag_path = self._start_with_flag(tmpdir)
-            # The service's idle watcher stopped the service: the flag is
-            # deleted — the prefix is closing even though a client (Orca)
-            # may still be connected.
-            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            cli.settimeout(3.0)
-            cli.connect(sock_path)
-            os.remove(flag_path)
-            end = time.time() + 4
-            while time.time() < end and proc.poll() is None:
-                time.sleep(0.05)
-            self.assertIsNotNone(proc.poll(),
-                                 "supervisor did not exit after the service flag vanished")
-            self.assertEqual(proc.returncode, 0)
-            self.assertFalse(os.path.exists(sock_path),
-                             "socket file survived the supervisor exit")
-            cli.close()
-            if proc.stdout:
-                proc.stdout.close()
-        finally:
-            import shutil
 
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-class NoFlagTests(unittest.TestCase):
-    """No service flag is an event-driven wait, never a give-up."""
+class ImmediateSpawnTests(unittest.TestCase):
+    """No service, no flag: the spawn is immediate and unconditional."""
 
     def setUp(self):
         if not os.path.exists(SOCK_BIN):
             raise unittest.SkipTest("wine-a11y-sock not built")
-        self.tmpdir = tempfile.mkdtemp(prefix="sock-noflag-")
+        self.tmpdir = tempfile.mkdtemp(prefix="sock-immediate-")
         self.sock_path = os.path.join(self.tmpdir, "test.sock")
-        self.flag_path = os.path.join(self.tmpdir, "orca-bridge-svc.flag")
+        self.log_path = os.path.join(self.tmpdir, "sup.log")
         self.agent_script = os.path.join(self.tmpdir, "fake_agent_stdio.py")
         self.wine_script = os.path.join(self.tmpdir, "fake_wine.py")
         _write_script(self.agent_script, FAKE_AGENT_STDIO)
@@ -344,31 +304,28 @@ class NoFlagTests(unittest.TestCase):
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_no_service_flag_waits_event_driven(self):
-        # No flag: the supervisor must NOT give up on a fixed deadline (the
-        # service may not have started yet — the 15 s bug). It keeps
-        # waiting event-driven: still alive after two seconds, socket
-        # bound, nothing spawned, no READY emitted. Only a signal ends it
-        # (rc 0, socket cleaned up).
+    def test_supervisor_spawns_agents_immediately_and_stays_up(self):
+        # No flag file exists anywhere; the supervisor starts, spawns the
+        # agent right away (READY within the first moments — the bridge is
+        # up before the game), and keeps serving. It is NOT ended by the
+        # absence of any client: the extension owns its lifetime.
         proc = subprocess.Popen(
-            [SOCK_BIN, "--sock", self.sock_path, "--svc-flag", self.flag_path,
+            [SOCK_BIN, "--sock", self.sock_path, "--log", self.log_path,
              "--wine", self.wine_script,
              "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=dict(os.environ, FAKE_AGENT_SCRIPT=self.agent_script),
         )
         try:
-            time.sleep(2.0)
+            ready = proc.stdout.readline()
+            self.assertIn(b"READY", ready, "READY did not follow the immediate spawn")
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                log = fh.read()
+            self.assertIn("spawning agents over stdio pipes", log)
+            self.assertIn("spawn wine=", log)
+            time.sleep(1.0)
             self.assertIsNone(proc.poll(),
-                              "supervisor gave up while the service had not announced itself")
-            self.assertTrue(os.path.exists(self.sock_path),
-                            "socket file vanished while the supervisor waits")
-            import select
-            has_output = bool(select.select([proc.stdout], [], [], 0.3)[0])
-            self.assertFalse(
-                has_output and b"READY" in (proc.stdout.read1(16) or b""),
-                "READY emitted without the service flag",
-            )
+                              "supervisor gave up with no client connected")
         finally:
             proc.terminate()
             try:
@@ -378,46 +335,6 @@ class NoFlagTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertFalse(os.path.exists(self.sock_path),
                          "socket file survived the supervisor exit")
-
-    def test_flag_appearing_late_triggers_the_spawn(self):
-        # The service starts long after the supervisor (wineserver booted
-        # before the extension ran): the flag appearing is the spawn
-        # trigger, and READY follows immediately — no deadline anywhere.
-        proc = subprocess.Popen(
-            [SOCK_BIN, "--sock", self.sock_path, "--svc-flag", self.flag_path,
-             "--wine", self.wine_script,
-             "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, FAKE_AGENT_SCRIPT=self.agent_script),
-        )
-        try:
-            time.sleep(1.0)
-            self.assertIsNone(proc.poll(), "supervisor gave up before the flag appeared")
-            _write_script(self.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
-            ready = proc.stdout.readline()
-            self.assertIn(b"READY", ready)
-            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            cli.settimeout(3.0)
-            cli.connect(self.sock_path)
-            cli.sendall(b'{"id":5,"cmd":"ping"}\n')
-            end = time.time() + 3
-            resp = b""
-            while time.time() < end and b'"id":5' not in resp:
-                try:
-                    resp += cli.recv(4096)
-                except OSError:
-                    break
-            self.assertIn(b'"ok"', resp, f"child never answered through the pipes: {resp!r}")
-            cli.close()
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            if proc.stdout:
-                proc.stdout.close()
 
     def test_supervisor_refuses_to_run_without_sock(self):
         proc = subprocess.Popen(

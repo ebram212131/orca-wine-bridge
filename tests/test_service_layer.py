@@ -1,21 +1,22 @@
-"""Service-layer tests: OrcaWineBridge as a Windows service in every prefix.
+"""No-service layer tests: the supervisor spawns the agents, nothing else.
 
 Two layers are covered without Wine:
 
-* Extension logic (``_service_registered`` / ``_ensure_service`` /
-  ``_close_prefix`` / ``_launch_supervisor``) — registry-file parsing,
-  install command construction, the one-time prefix shutdown, and the
-  supervisor launch (which passes the service flag path, the wine command
-  and the staged agent paths so the supervisor can spawn the agents as
-  stdio pipe children), all against stub Orca/gi modules.
-* The Linux supervisor's service-flag mode: the OrcaWineBridge service
-  announces itself by creating its flag file inside the prefix — that flag
-  IS the service's message; the supervisor spawns the agents itself over
+* Extension logic (``_legacy_service_registered`` / ``_remove_legacy_service`` /
+  ``_launch_supervisor``) — registry-file parsing for the LEGACY
+  OrcaWineBridge service registration (deleted once per prefix so
+  services.exe can never start stray agents from it), and the supervisor
+  launch (which passes the wine command and the staged agent paths so the
+  supervisor can spawn the agents as stdio pipe children immediately),
+  all against stub Orca/gi modules. There is NO service install, NO
+  prefix shutdown and NO net start anywhere.
+* The Linux supervisor's immediate-spawn mode: it spawns the agents over
   stdio pipes (the v0.9 transport, exercised here through a fake wine
-  launcher), the AF_UNIX socket stays Linux-side only, and the supervisor
-  dies with the service flag. When no flag has appeared yet the supervisor
-  waits EVENT-DRIVEN with no deadline — only a client leaving, all
-  children dying, the flag disappearing, or a signal ends it.
+  launcher) the moment its socket is bound — no flag, no service,
+  nothing to wait for — so the bridge is up BEFORE the game. The AF_UNIX
+  socket stays Linux-side only. The only exits are real events: all
+  children dying (wineserver shut the prefix down) or a signal — a
+  client connecting or leaving never ends it.
 
 Runs anywhere Python 3 runs — no Wine, no X11, no desktop.
 """
@@ -27,7 +28,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 
@@ -70,13 +70,30 @@ def _make_ext() -> wine_bridge.WineBridge:
     return wine_bridge.WineBridge()
 
 
-class ServiceRegisteredTests(unittest.TestCase):
+def _write_service_header_body() -> str:
+    return (
+        "[System" + _REG_DOUBLE + "CurrentControlSet" + _REG_DOUBLE
+        + "Services" + _REG_DOUBLE + "OrcaWineBridge] 1700000000\n"
+        + "#time=1d2c3\n"
+        + '"Start"=dword:00000002\n'
+        + '"ImagePath"=str(2):"C:' + _REG_DOUBLE + 'windows'
+        + _REG_DOUBLE + 'system32' + _REG_DOUBLE + 'wine-a11y-bridge.exe"\n'
+        + "\n"
+        + "[Software" + _REG_DOUBLE + "Wine" + _REG_DOUBLE
+        + "DllOverrides] 1700000001\n"
+        + '"uiautomationcore"="native,builtin"\n'
+    )
+
+
+class LegacyServiceDetectionTests(unittest.TestCase):
+    """The system.reg parser that finds the LEGACY service registration."""
+
     def setUp(self):
-        wine_bridge._SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
         self.tmp = tempfile.mkdtemp(prefix="svc-reg-")
 
     def tearDown(self):
-        wine_bridge._SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
         import shutil
 
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -89,42 +106,25 @@ class ServiceRegisteredTests(unittest.TestCase):
             fh.write(body)
         return prefix
 
-    def _service_header(self) -> str:
-        return (
-            "[System" + _REG_DOUBLE + "CurrentControlSet" + _REG_DOUBLE
-            + "Services" + _REG_DOUBLE + "OrcaWineBridge] 1700000000\n"
-        )
-
-    def test_service_key_is_detected(self):
-        body = (
-            self._service_header()
-            + "#time=1d2c3\n"
-            + '"Start"=dword:00000002\n'
-            + '"ImagePath"=str(2):"C:' + _REG_DOUBLE + 'windows'
-            + _REG_DOUBLE + 'system32' + _REG_DOUBLE + 'wine-a11y-bridge.exe"\n'
-            + "\n"
-            + "[Software" + _REG_DOUBLE + "Wine" + _REG_DOUBLE
-            + "DllOverrides] 1700000001\n"
-            + '"uiautomationcore"="native,builtin"\n'
-        )
-        prefix = self._write_reg(body)
-        self.assertTrue(wine_bridge._service_registered(prefix))
+    def test_legacy_key_is_detected(self):
+        prefix = self._write_reg(_write_service_header_body())
+        self.assertTrue(wine_bridge._legacy_service_registered(prefix))
         # Cached: a second call must not re-read (and survives file removal).
         os.remove(os.path.join(prefix, "system.reg"))
-        self.assertTrue(wine_bridge._service_registered(prefix))
+        self.assertTrue(wine_bridge._legacy_service_registered(prefix))
 
-    def test_missing_service_key_is_not_detected(self):
+    def test_missing_legacy_key_is_not_detected(self):
         prefix = self._write_reg(
             "[System" + _REG_DOUBLE + "CurrentControlSet" + _REG_DOUBLE
             + "Services" + _REG_DOUBLE + "WineBoot] 1700000000\n"
             + '"Start"=dword:00000002\n'
         )
-        self.assertFalse(wine_bridge._service_registered(prefix))
+        self.assertFalse(wine_bridge._legacy_service_registered(prefix))
 
     def test_missing_hive_is_not_detected(self):
         prefix = os.path.join(self.tmp, "empty")
         os.makedirs(prefix, exist_ok=True)
-        self.assertFalse(wine_bridge._service_registered(prefix))
+        self.assertFalse(wine_bridge._legacy_service_registered(prefix))
 
 
 class _FakeProc:
@@ -146,10 +146,98 @@ class _FakeProc:
         return 0
 
 
-class EnsureServiceTests(unittest.TestCase):
+class RemoveLegacyServiceTests(unittest.TestCase):
+    """_remove_legacy_service deletes the legacy registration once per prefix."""
+
     def setUp(self):
-        wine_bridge._SERVICE_CACHE.clear()
-        self.tmp = tempfile.mkdtemp(prefix="svc-install-")
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_REMOVAL_DONE.clear()
+        self.tmp = tempfile.mkdtemp(prefix="svc-legacy-")
+        self.prefix = os.path.join(self.tmp, "prefix")
+        os.makedirs(os.path.join(self.prefix, "drive_c", "windows"), exist_ok=True)
+        self.wine_cmd = os.path.join(self.tmp, "wine")
+        with open(self.wine_cmd, "wb") as fh:
+            fh.write(b"#!/bin/sh\n")
+        self.ext = _make_ext()
+        self.runs: list[list[str]] = []
+        self._orig_run = wine_bridge.subprocess.run
+        wine_bridge.subprocess.run = self._record_run
+        self._run_result = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=b"", stderr=b""
+        )
+        self.info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
+        self.env = {"WINEPREFIX": self.prefix, "PATH": os.environ["PATH"]}
+
+    def tearDown(self):
+        wine_bridge.subprocess.run = self._orig_run
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_REMOVAL_DONE.clear()
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _record_run(self, cmd, *args, **kwargs):
+        self.runs.append(list(cmd))
+        return self._run_result
+
+    def _write_legacy_reg(self):
+        with open(os.path.join(self.prefix, "system.reg"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(_write_service_header_body())
+
+    def test_no_legacy_key_never_runs_anything(self):
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.assertEqual(self.runs, [])
+
+    def test_legacy_key_is_deleted_once_through_live_registry(self):
+        self._write_legacy_reg()
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.assertEqual(len(self.runs), 1, f"runs: {self.runs}")
+        cmd = self.runs[0]
+        self.assertEqual(cmd[0], self.wine_cmd)
+        self.assertEqual(cmd[1], "reg")
+        self.assertEqual(cmd[2], "delete")
+        self.assertIn("HKLM" + _BS + "System" + _BS + "CurrentControlSet"
+                      + _BS + "Services" + _BS + "OrcaWineBridge", cmd)
+        self.assertIn("/f", cmd)
+        # Cached: a second call must not run anything.
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.assertEqual(len(self.runs), 1, f"second pass re-ran: {self.runs}")
+
+    def test_stale_service_flag_is_removed_with_the_key(self):
+        self._write_legacy_reg()
+        stale = os.path.join(self.prefix, "drive_c", "windows",
+                             "orca-bridge-svc.flag")
+        with open(stale, "w", encoding="utf-8") as fh:
+            fh.write("ORCA-WINE-BRIDGE-SERVICE\n")
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.assertFalse(os.path.exists(stale),
+                         "stale service flag survived the cleanup")
+
+    def test_failed_delete_is_retried_on_the_next_call(self):
+        self._write_legacy_reg()
+        self._run_result = subprocess.CompletedProcess(
+            args=[], returncode=3, stdout=b"", stderr=b"reg delete failed"
+        )
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.ext._remove_legacy_service(self.info, self.wine_cmd, self.env)
+        self.assertEqual(len(self.runs), 2,
+                         "a failed delete must be retried, not cached")
+
+
+class EnsureClientLaunchFlowTests(unittest.TestCase):
+    """_ensure_client launches the supervisor directly — no service layer."""
+
+    _ASSET_NAMES = (
+        "_AGENT_EXE", "_AGENT32_EXE", "_NVDA_EXE", "_SOCK_BIN",
+        "_SAPI64_DLL", "_SAPI32_DLL", "_HOOK64_DLL", "_HOOK32_DLL",
+        "_UIA64_DLL", "_UIA32_DLL",
+    )
+
+    def setUp(self):
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_REMOVAL_DONE.clear()
+        self.tmp = tempfile.mkdtemp(prefix="svc-launch-")
         self.prefix = os.path.join(self.tmp, "prefix")
         sys32 = os.path.join(self.prefix, "drive_c", "windows", "system32")
         os.makedirs(sys32, exist_ok=True)
@@ -169,11 +257,22 @@ class EnsureServiceTests(unittest.TestCase):
         self._run_result = subprocess.CompletedProcess(
             args=[], returncode=0, stdout=b"", stderr=b""
         )
+        self._orig_binaries = {
+            name: getattr(wine_bridge, name) for name in self._ASSET_NAMES
+        }
+        for name in self._ASSET_NAMES:
+            path = os.path.join(self.tmp, name + ".bin")
+            with open(path, "wb") as fh:
+                fh.write(b"payload-" + name.encode())
+            setattr(wine_bridge, name, path)
 
     def tearDown(self):
+        for name, path in self._orig_binaries.items():
+            setattr(wine_bridge, name, path)
         wine_bridge.subprocess.run = self._orig_run
         wine_bridge.subprocess.Popen = self._orig_popen
-        wine_bridge._SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_SERVICE_CACHE.clear()
+        wine_bridge._LEGACY_REMOVAL_DONE.clear()
         import shutil
 
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -186,185 +285,79 @@ class EnsureServiceTests(unittest.TestCase):
         self.popens.append(list(cmd))
         return _FakeProc()
 
-
-class EnsureServiceBehaviour(EnsureServiceTests):
-    def test_install_fires_service_install(self):
-        info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
-        env = {"WINEPREFIX": self.prefix, "PATH": os.environ["PATH"]}
-        state = self.ext._ensure_service(info, self.wine_cmd, env)
-        self.assertEqual(state, "installed")
-        self.assertEqual(len(self.runs), 1, f"expected only the install run, got {self.runs}")
-        cmd = self.runs[0]
-        self.assertEqual(cmd[0], self.wine_cmd)
-        self.assertIn("C:" + _BS + "windows" + _BS + "system32"
-                      + _BS + "wine-a11y-bridge.exe", cmd)
-        self.assertIn("--service-install", cmd)
-        self.assertIn("--sock", cmd)
-        self.assertIn(info.sock_path, cmd)
-        # Cached after success.
-        self.assertTrue(wine_bridge._service_registered(self.prefix))
-
-    def test_registered_prefix_skips_the_install_run(self):
-        wine_bridge._SERVICE_CACHE[os.path.realpath(self.prefix)] = True
-        info = _make_info(self.prefix)
-        state = self.ext._ensure_service(info, self.wine_cmd, {"WINEPREFIX": self.prefix})
-        self.assertEqual(state, "registered")
-        self.assertEqual(self.runs, [])
-
-    def test_missing_staged_agent_fails(self):
-        os.remove(self.staged_agent)
-        info = _make_info(self.prefix)
-        state = self.ext._ensure_service(info, self.wine_cmd, {"WINEPREFIX": self.prefix})
-        self.assertEqual(state, "failed")
-        self.assertEqual(self.runs, [])
-
-    def test_install_failure_returns_failed(self):
-        self._run_result = subprocess.CompletedProcess(
-            args=[], returncode=3, stdout=b"", stderr=b"CreateService failed"
-        )
-        info = _make_info(self.prefix)
-        state = self.ext._ensure_service(info, self.wine_cmd, {"WINEPREFIX": self.prefix})
-        self.assertEqual(state, "failed")
-
-    def test_wineserver_sibling_preferred_over_path(self):
-        sibling = os.path.join(self.tmp, "wineserver")
-        with open(sibling, "wb") as fh:
-            fh.write(b"#!")
-        self.assertEqual(self.ext._wineserver_for(self.wine_cmd), sibling)
-        # No sibling next to the loader: whatever PATH resolves (a literal
-        # "wineserver" or an absolute path on machines with wine installed).
-        fallback = self.ext._wineserver_for("/nonexistent-dir/wine")
-        self.assertTrue(fallback == "wineserver" or fallback.endswith("/wineserver"),
-                        f"unexpected wineserver fallback: {fallback!r}")
-
-
-class EnsureClientServiceFlowTests(EnsureServiceTests):
-    """_ensure_client wires the service layer before the legacy spawn loop."""
-
-    _ASSET_NAMES = (
-        "_AGENT_EXE", "_AGENT32_EXE", "_NVDA_EXE", "_SOCK_BIN",
-        "_SAPI64_DLL", "_SAPI32_DLL", "_HOOK64_DLL", "_HOOK32_DLL",
-        "_UIA64_DLL", "_UIA32_DLL",
-    )
-
-    def setUp(self):
-        super().setUp()
-        self._orig_binaries = {
-            name: getattr(wine_bridge, name) for name in self._ASSET_NAMES
-        }
-
-    def tearDown(self):
-        for name, path in self._orig_binaries.items():
-            setattr(wine_bridge, name, path)
-        super().tearDown()
-
-    def _prime(self):
-        """Stage every module-level asset the deploy steps expect.
-
-        Priming ALL of them (not only the agents) makes the deploy behave
-        identically whether or not built binaries happen to exist — CI runs
-        this suite after build.sh built the real ones into the source tree.
-        """
-        for name in self._ASSET_NAMES:
-            path = os.path.join(self.tmp, name + ".bin")
-            with open(path, "wb") as fh:
-                fh.write(b"payload-" + name.encode())
-            setattr(wine_bridge, name, path)
-
     def _supervisor_popens(self):
         return [c for c in self.popens if "--sock" in c]
 
     def _runs_with(self, needle):
         return [r for r in self.runs if any(needle in a for a in r)]
 
-    def test_install_path_closes_prefix_and_returns_none(self):
-        self._prime()
-        info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
-        result = self.ext._ensure_client(info, launch=True)
-        self.assertIsNone(result)
-        # install + wineboot shutdown + wineserver -k, in that order
-        installs = self._runs_with("--service-install")
-        boots = self._runs_with("--shutdown")
-        kills = self._runs_with("-k")
-        self.assertEqual(len(installs), 1, f"runs: {self.runs}")
-        self.assertEqual(len(boots), 1, f"runs: {self.runs}")
-        self.assertEqual(len(kills), 1, f"runs: {self.runs}")
-        self.assertIn("C:\\windows\\system32\\wine-a11y-bridge.exe", installs[0])
-        self.assertIn(info.sock_path, installs[0])
-        # The supervisor must not be spawned on this pass.
-        self.assertEqual(self._supervisor_popens(), [])
-
-    def test_registered_path_launches_service_supervisor_once(self):
-        self._prime()
-        wine_bridge._SERVICE_CACHE[os.path.realpath(self.prefix)] = True
+    def test_first_focus_launches_supervisor_with_no_service_layer(self):
+        # First focus on a FRESH prefix (no legacy key): the supervisor is
+        # launched immediately — no service install, no one-time prefix
+        # shutdown, no relaunch dance. The bridge is up before the game on
+        # the very first launch.
         info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
         orig_reader = wine_bridge.WineBridge._supervisor_reader
         wine_bridge.WineBridge._supervisor_reader = lambda self_, info_, proc_: None
         try:
             result = self.ext._ensure_client(info, launch=True)
             self.assertIsNone(result)
-            # The service is the one and only starter: exactly ONE
-            # supervisor launch — no spawn fallback, no per-candidate
-            # retries. The launch carries the service's flag path, the wine
-            # command and the staged agent path so the supervisor can spawn
-            # the stdio pipe children the moment the flag appears.
             sup = self._supervisor_popens()
             self.assertEqual(len(sup), 1, f"popens: {self.popens}")
             self.assertIn("--sock", sup[0])
             self.assertIn(info.sock_path, sup[0])
-            self.assertIn("C:\\windows\\system32\\wine-a11y-bridge.exe", sup[0])
-            self.assertIn("--svc-flag", sup[0])
-            self.assertIn(wine_bridge._svc_flag_path(self.prefix), sup[0])
             self.assertIn("--wine", sup[0])
-            # The launch uses the first candidate — the recovered wine_bin.
             self.assertEqual(sup[0][sup[0].index("--wine") + 1], info.wine_bin)
             self.assertIn("--agent", sup[0])
+            self.assertIn("C:\\windows\\system32\\wine-a11y-bridge.exe", sup[0])
             # Only the 64-bit agent is staged in this rig — no --agent32.
             self.assertNotIn("--agent32", sup[0])
-            # No manual start anywhere: services.exe auto-starts the service
-            # at wineserver boot (Start=2), and the event-driven wait absorbs
-            # whatever boot timing it chooses. The launch still carries the
-            # diag mirror path so the wait is diagnosable from one log.
-            self.assertEqual(self._runs_with("--service-start"), [],
-                             f"runs: {self.runs}")
-            self.assertEqual(self._runs_with("wineboot"), [])
-            self.assertIn("--diag", sup[0])
+            # NO service layer anywhere: no svc flag, no diag mirror, no
+            # install, no net start, no wineboot shutdown, no wineserver -k.
+            self.assertNotIn("--svc-flag", sup[0])
+            self.assertNotIn("--diag", sup[0])
+            self.assertEqual(self.runs, [], f"unexpected wine runs: {self.runs}")
+            self.assertEqual(self._runs_with("--service-install"), [])
+            self.assertEqual(self._runs_with("net"), [])
+            self.assertEqual(self._runs_with("--shutdown"), [])
+            self.assertEqual(self._runs_with("-k"), [])
         finally:
             wine_bridge.WineBridge._supervisor_reader = orig_reader
 
-    def test_failed_service_keeps_bridge_down(self):
-        self._prime()
-        # The deploy re-stages the agent, so force the failure through the
-        # install command's exit code instead.
-        self._run_result = subprocess.CompletedProcess(
-            args=[], returncode=3, stdout=b"", stderr=b"CreateService failed"
-        )
+    def test_legacy_prefix_is_cleaned_and_still_launches(self):
+        # A prefix that carries the OLD service registration: the launch
+        # still happens immediately, and the legacy key is deleted through
+        # the live registry — once — so services.exe cannot start strays.
+        with open(os.path.join(self.prefix, "system.reg"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(_write_service_header_body())
         info = _make_info(self.prefix, env={"STEAM_COMPAT_DATA_PATH": self.tmp})
-        result = self.ext._ensure_client(info, launch=True)
-        self.assertIsNone(result)
-        # No spawn fallback: a failed service keeps the bridge down until the
-        # next window focus retries the install — nothing may be launched.
-        self.assertEqual(self._supervisor_popens(), [],
-                         f"spawn fallback still exists: {self.popens}")
-        # No service install ran (the wine command fails with rc=3), so
-        # the prefix must NOT be shut down either.
-        self.assertEqual(self._runs_with("wineboot"), [])
+        orig_reader = wine_bridge.WineBridge._supervisor_reader
+        wine_bridge.WineBridge._supervisor_reader = lambda self_, info_, proc_: None
+        try:
+            self.ext._ensure_client(info, launch=True)
+        finally:
+            wine_bridge.WineBridge._supervisor_reader = orig_reader
+        deletes = [r for r in self.runs
+                   if len(r) > 2 and r[1] == "reg" and r[2] == "delete"]
+        self.assertEqual(len(deletes), 1, f"runs: {self.runs}")
+        sup = self._supervisor_popens()
+        self.assertEqual(len(sup), 1, f"popens: {self.popens}")
 
 
-class ServiceSockE2ETests(unittest.TestCase):
-    """The supervisor's service-flag mode, against a fake wine launcher.
+class SockE2ETests(unittest.TestCase):
+    """The supervisor's immediate-spawn mode, against a fake wine launcher.
 
     The supervisor spawns the agents itself as stdio pipe children
-    (``wine <agent>.exe --stdio`` — the v0.9 transport) the moment the
-    OrcaWineBridge service's announcement flag appears inside the prefix;
-    the AF_UNIX socket only ever carries Orca extension clients.
+    (``wine <agent>.exe --stdio`` — the v0.9 transport) the moment its
+    socket is bound — no service, no flag, nothing to wait for; the
+    AF_UNIX socket only ever carries Orca extension clients.
     """
 
     proc = None
     tmpdir = None
     sock_path = None
     log_path = None
-    flag_path = None
     wine_cmd = None
 
     FAKE_AGENT_STDIO = """
@@ -411,10 +404,9 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
             import stat as _stat
             os.chmod(path, os.stat(path).st_mode | _stat.S_IEXEC)
 
-    def _start(self, with_flag=False):
+    def _start(self):
         if not os.path.exists(SOCK_BIN):
             raise unittest.SkipTest("wine-a11y-sock not built")
-        import stat as _stat
 
         self.tmpdir = tempfile.mkdtemp(prefix="svc-e2e-")
         agent_script = os.path.join(self.tmpdir, "fake_agent_stdio.py")
@@ -423,11 +415,8 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
         self._write(self.wine_cmd, self.FAKE_WINE, executable=True)
         self.sock_path = os.path.join(self.tmpdir, "test.sock")
         self.log_path = os.path.join(self.tmpdir, "sup.log")
-        self.flag_path = os.path.join(self.tmpdir, "orca-bridge-svc.flag")
-        if with_flag:
-            self._write(self.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
         cmd = [SOCK_BIN, "--sock", self.sock_path, "--log", self.log_path,
-               "--svc-flag", self.flag_path, "--wine", self.wine_cmd,
+               "--wine", self.wine_cmd,
                "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -460,18 +449,18 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
             time.sleep(0.05)
         return None
 
-    def test_flag_present_spawns_children_and_routes(self):
+    def test_spawn_is_immediate_ready_and_routing_work(self):
         import socket as _socket
 
-        self._start(with_flag=True)
-        # The service flag is already there (services.exe auto-started the
-        # service long before): the agents spawn on the first loop round and
-        # READY follows immediately.
+        self._start()
+        # No flag, no service: the agents spawn the moment the socket is
+        # bound, and READY follows immediately — the bridge is up before
+        # the game, every single time.
         ready = self.proc.stdout.readline()
         self.assertIn(b"READY", ready)
         with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
             log = fh.read()
-        self.assertIn("service flag seen", log)
+        self.assertIn("spawning agents over stdio pipes", log)
         self.assertIn("spawn wine=", log)
         # The Orca client connects afterwards and gets its requests routed
         # to the spawned child over the stdio pipes, whose answers come back.
@@ -495,93 +484,63 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
         self.assertEqual(rc, 0)
         cli.close()
 
-    def test_no_service_flag_is_an_event_driven_wait_never_a_deadline(self):
+    def test_client_ping_and_leaving_never_ends_the_supervisor(self):
         import socket as _socket
-        import select
 
         self._start()
-        # No service flag: the supervisor waits INDEFINITELY (the service
-        # may not have started at all when the supervisor comes up — the
-        # 15 s bug). It must still be alive after two seconds, with the
-        # wait logged; no READY, nothing spawned.
-        time.sleep(2.0)
-        self.assertIsNone(self.proc.poll(),
-                          "supervisor gave up while the service had not announced itself")
-        with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
-            log = fh.read()
-        self.assertIn("waiting for the OrcaWineBridge service flag (no timeout)", log)
-        self.assertNotIn("spawn wine=", log)
-        has_output = bool(select.select([self.proc.stdout], [], [], 0.3)[0])
-        out = (self.proc.stdout.read1(16) or b"") if has_output else b""
-        self.assertNotIn(b"READY", out, f"READY without the service flag: {out!r}")
-        # The only event-driven exit before any spawn: its client leaving
-        # (the extension reader that owned the wait is gone).
+        ready = self.proc.stdout.readline()
+        self.assertIn(b"READY", ready)
+        # A client links, pings and leaves — the supervisor must stay up
+        # (Orca may reconnect or probe; the extension terminates the
+        # supervisor it owns explicitly when it needs to).
         cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
         cli.settimeout(3.0)
         cli.connect(self.sock_path)
         cli.sendall(b'{"id":1,"cmd":"ping"}\n')
-        cli.close()
-        rc = self._wait_proc_exit()
-        self.assertIsNotNone(rc, "supervisor did not exit after its client left")
-        self.assertEqual(rc, 0)
-        self.assertFalse(os.path.exists(self.sock_path), "socket left behind on exit")
-
-    def test_client_may_connect_before_the_service_announces(self):
-        import socket as _socket
-
-        self._start()
-        # The extension connects first and waits for READY; the service
-        # starts afterwards and its flag appears — the real boot order.
-        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        cli.settimeout(3.0)
-        cli.connect(self.sock_path)
-        self._write(self.flag_path, "ORCA-WINE-BRIDGE-SERVICE\n")
-        ready = self.proc.stdout.readline()
-        self.assertIn(b"READY", ready)
-        # Now routing works both ways through the spawned child.
-        cli.sendall(b'{"id":9,"cmd":"ping"}\n')
         end = time.time() + 3
         resp = b""
-        while time.time() < end and b'"id":9' not in resp:
+        while time.time() < end and b'"id":1' not in resp:
             try:
                 resp += cli.recv(4096)
             except OSError:
                 break
-        self.assertIn(b'"ok"', resp, f"child never answered: {resp!r}")
+        self.assertIn(b'"ok"', resp)
         cli.close()
-
-    def test_service_flag_disappearing_ends_the_supervisor(self):
-        import socket as _socket
-
-        self._start(with_flag=True)
-        ready = self.proc.stdout.readline()
-        self.assertIn(b"READY", ready)
-        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        cli.settimeout(3.0)
-        cli.connect(self.sock_path)
-        # The service's idle watcher stopped the service: the flag is
-        # deleted — the prefix is closing even though the client stays.
-        os.remove(self.flag_path)
-        rc = self._wait_proc_exit()
-        self.assertIsNotNone(rc, "supervisor did not exit after the flag vanished")
-        self.assertEqual(rc, 0)
-        self.assertFalse(os.path.exists(self.sock_path),
-                         "socket file survived the supervisor exit")
-        cli.close()
+        time.sleep(1.0)
+        self.assertIsNone(self.proc.poll(),
+                          "supervisor exited when its client left")
+        # A fresh client can connect and be served right away.
+        cli2 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cli2.settimeout(3.0)
+        cli2.connect(self.sock_path)
+        cli2.sendall(b'{"id":2,"cmd":"ping"}\n')
+        end = time.time() + 3
+        resp = b""
+        while time.time() < end and b'"id":2' not in resp:
+            try:
+                resp += cli2.recv(4096)
+            except OSError:
+                break
+        self.assertIn(b'"ok"', resp, f"reconnected client never answered: {resp!r}")
+        cli2.close()
 
     def test_second_supervisor_is_refused_on_same_socket(self):
         import socket as _socket
 
-        self._start(with_flag=True)
+        self._start()
+        ready = self.proc.stdout.readline()
+        self.assertIn(b"READY", ready)
         # The flock arbitration: a second supervisor for the same socket
         # loses the lock and exits at once (rc=2) — while the first one
-        # keeps serving.
-        b_cmd = [SOCK_BIN, "--sock", self.sock_path, "--svc-flag", self.flag_path,
+        # keeps serving. This is the single-instance guarantee that makes
+        # a duplicate start harmless (race-free by construction).
+        b_cmd = [SOCK_BIN, "--sock", self.sock_path,
                  "--wine", self.wine_cmd,
                  "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
-        b_proc = subprocess.Popen(b_cmd, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL,
-                                  env=dict(os.environ, FAKE_AGENT_SCRIPT="/bin/true"))
+        b_proc = subprocess.Popen(
+            b_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, FAKE_AGENT_SCRIPT="/bin/true"),
+        )
         try:
             b_rc = None
             end = time.time() + 5
@@ -596,9 +555,20 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
             if b_proc.poll() is None:
                 b_proc.kill()
             b_proc.stdout and b_proc.stdout.close()
-        # The first supervisor is unaffected: it saw the flag and spawned.
-        ready = self.proc.stdout.readline()
-        self.assertIn(b"READY", ready)
+        # The first supervisor is unaffected.
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        cli.sendall(b'{"id":3,"cmd":"ping"}\n')
+        end = time.time() + 3
+        resp = b""
+        while time.time() < end and b'"id":3' not in resp:
+            try:
+                resp += cli.recv(4096)
+            except OSError:
+                break
+        self.assertIn(b'"ok"', resp)
+        cli.close()
 
 
 if __name__ == "__main__":

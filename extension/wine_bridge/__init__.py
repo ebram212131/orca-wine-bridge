@@ -435,24 +435,25 @@ def _deploy_uia_user_settings(
 
 
 _SERVICE_NAME = "OrcaWineBridge"
-_SERVICE_CACHE: dict[str, bool] = {}
+_LEGACY_SERVICE_CACHE: dict[str, bool] = {}
+_LEGACY_REMOVAL_DONE: set[str] = set()
 
 
-def _service_registered(wine_prefix: str) -> bool:
-    """True when the OrcaWineBridge service key exists in the prefix's HKLM hive.
+def _legacy_service_registered(wine_prefix: str) -> bool:
+    """True when the LEGACY OrcaWineBridge service key still exists in the prefix.
 
     Windows services live in HKLM\\System\\CurrentControlSet\\Services, which
     Wine persists as the prefix's ``system.reg`` text file. Reading that file
-    directly is a cheap, wine-free check — it lets the focus handler install
-    the service exactly once per prefix without spawning a wine process or
-    running a timed polling loop. Wine escapes key separators in .reg files,
+    directly is a cheap, wine-free check. It exists here ONLY so the leftover
+    registration can be deleted once per prefix (see ``_remove_legacy_service``)
+    before services.exe can start stray agents from it. Wine escapes key
+    separators in .reg files,
     so the header looks like ``[System\\\\CurrentControlSet\\\\Services\\\\
     OrcaWineBridge]`` on disk (double backslashes); the lookup below builds
-    the same shape. The result is cached per prefix per session; the service
-    installer refreshes the entry after a successful install.
+    the same shape. The result is cached per prefix per session.
     """
     key = os.path.realpath(wine_prefix)
-    cached = _SERVICE_CACHE.get(key)
+    cached = _LEGACY_SERVICE_CACHE.get(key)
     if cached is not None:
         return cached
     needle = (
@@ -473,46 +474,8 @@ def _service_registered(wine_prefix: str) -> bool:
                     break
     except OSError:
         found = False
-    _SERVICE_CACHE[key] = found
+    _LEGACY_SERVICE_CACHE[key] = found
     return found
-
-
-def _agent_diag_path(wine_prefix: str) -> str | None:
-    """Path of the staged agent's diagnostic log (prefix-local, host-readable).
-
-    The agent appends its transport/link story (socket() error codes,
-    connect attempts, link-ups) to agent-diag.log next to its own exe, so
-    the Linux supervisor — which cannot see inside the wine session — can
-    mirror exactly why a link has or has not happened into the bridge log.
-    The system32 (64-bit) agent is preferred, mirroring _ensure_service's
-    agent choice.
-    """
-    sys32 = os.path.join(wine_prefix, "drive_c", "windows", "system32",
-                         "wine-a11y-bridge.exe")
-    syswow = os.path.join(wine_prefix, "drive_c", "windows", "syswow64",
-                          "wine-a11y-bridge32.exe")
-    if os.path.isfile(sys32):
-        return os.path.join(wine_prefix, "drive_c", "windows", "system32",
-                            "agent-diag.log")
-    if os.path.isfile(syswow):
-        return os.path.join(wine_prefix, "drive_c", "windows", "syswow64",
-                            "agent-diag.log")
-    return None
-
-
-def _svc_flag_path(wine_prefix: str) -> str:
-    """Host path of the service's announcement flag inside the prefix.
-
-    The OrcaWineBridge service writes drive_c\\windows\\orca-bridge-svc.flag
-    the moment services.exe starts it (derived from its own exe location,
-    so system32 and syswow64 installs both land in the same windows
-    directory) and deletes it when the prefix-idle watcher stops the
-    service. Its existence IS the service's message: the Linux supervisor's
-    event-driven wait spawns the stdio pipe agents the moment the flag
-    appears, and shuts down when it disappears — the v0.9 pipe transport
-    with a service-provided start signal, no socket inside Wine anywhere.
-    """
-    return os.path.join(wine_prefix, "drive_c", "windows", "orca-bridge-svc.flag")
 
 
 def _get_x11_active_window_info() -> tuple[str | None, int, str]:
@@ -1430,69 +1393,30 @@ class WineBridge(Extension):
             # deadline to enforce from out here).
             return None
 
-        # --- Windows-service layer (universal prefix auto-start) -------------
-        # The agent registers itself as a real Windows service inside the
-        # prefix, so the prefix's own services.exe starts it at wineserver
-        # boot — BEFORE any game — with the session's own loader and full
-        # environment. That is what makes UIA notifications (the in-process
-        # hook patch) work in Steam/Proton, Bottles, Lutris and CrossOver
-        # exactly like in plain .wine. The service announces itself with a
-        # flag file inside the prefix; the supervisor sees the flag and
-        # spawns the stdio pipe agents itself (the v0.9 transport — the
-        # AF_UNIX socket stays Linux-side only); when the last game closes,
-        # the service deletes the flag and stops itself so the Proton prefix
-        # can shut down. The service is the bridge's one and only starter:
-        # there is NO spawn fallback for a missing service — a prefix
-        # without the service stays unbridged until the install below
-        # succeeds, exactly the way BlindGameTalk runs its stand-in.
-        service_env = repair_agent_launch_env(dict(base_env), candidates[0])
-        service_state = self._ensure_service(info, candidates[0], service_env)
-        if service_state == "installed":
-            # One-time cost per prefix: commit the service by shutting the
-            # prefix down; the next launch starts with the service up.
-            self._close_prefix(info, candidates[0], service_env)
-            return None
-        if service_state != "registered":
-            # No spawn fallback: the service is the only starter. Report and
-            # wait for the next window focus to retry the install.
-            log.warning(
-                "WineBridge: service unavailable in %s (state=%s); bridge stays down "
-                "until the service installs — relaunch the game to retry",
-                info.wine_prefix, service_state,
-            )
-            _debug_log(f"launch service-state={service_state} prefix={info.wine_prefix}")
-            return None
-        # The service is registered in the registry, but services.exe only
-        # starts auto-start services at wineserver BOOT. After the prefix is
-        # closed (game exit) and reopened (next game launch), the service is
-        # registered but NOT running — the supervisor would wait forever for
-        # a flag that never comes. Start it manually with `net start`; if
-        # the service is already running, net start is a no-op.
-        svc_flag = _svc_flag_path(info.wine_prefix)
-        if not os.path.exists(svc_flag):
-            _debug_log(f"launch: service registered but flag absent — starting service manually")
-            try:
-                start_run = subprocess.run(
-                    [candidates[0], "net", "start", "OrcaWineBridge"],
-                    env=service_env,
-                    capture_output=True,
-                    timeout=15,
-                )
-                out_tail = (start_run.stdout or b"").decode("utf-8", "replace").strip()[-200:]
-                err_tail = (start_run.stderr or b"").decode("utf-8", "replace").strip()[-200:]
-                _debug_log(
-                    f"launch: net start rc={start_run.returncode} "
-                    f"prefix={info.wine_prefix} out={out_tail!r} err={err_tail!r}"
-                )
-            except (OSError, subprocess.SubprocessError) as err:
-                _debug_log(f"launch: net start FAILED: {err!r}")
-        client = self._launch_supervisor(info, candidates[0], service_env)
+        # --- No service anywhere: the supervisor spawns the agents ----------
+        # This version has NO Windows service and NO manual start path:
+        # the Linux supervisor spawns the agents itself as stdio pipe
+        # children the moment it is up. It is launched on prefix focus —
+        # BEFORE the game's UIA clients exist — so the bridge comes up
+        # before the game, every single time, with no services.exe anywhere
+        # to race or misfire (Wine's services.exe did not reliably auto-
+        # start the old registration on every wineserver boot: Proton
+        # sometimes ran the service, sometimes not, and a bridge that
+        # trusts it goes into the well). The ONLY starter is the
+        # supervisor's spawn; the agent itself refuses to run when its
+        # stdin is not a pipe, so nothing else can ever start one. The one
+        # piece of legacy work: delete the service registration older
+        # versions left in the prefix, once, so services.exe can no longer
+        # start stray agents from it.
+        agent_env = repair_agent_launch_env(dict(base_env), candidates[0])
+        self._remove_legacy_service(info, candidates[0], agent_env)
+        client = self._launch_supervisor(info, candidates[0], agent_env)
         if client is not None:
             return client
         log.info(
-            "WineBridge: supervisor on %s waits for the OrcaWineBridge service flag "
-            "(event-driven, no timeout) — the bridge activates the moment the "
-            "service announces itself and the agents spawn",
+            "WineBridge: supervisor on %s is up — the agents spawn immediately "
+            "over stdio pipes (no service, no wait): the bridge activates "
+            "before the game",
             info.sock_path,
         )
         _debug_log(f"launch pending prefix={info.wine_prefix}")
@@ -1520,18 +1444,14 @@ class WineBridge(Extension):
     def _supervisor_reader(self, info: WineProcessInfo, proc: subprocess.Popen) -> None:
         """Daemon reader for the supervisor's stdout — the event-driven link.
 
-        The supervisor writes a single ``READY`` line the moment the
-        OrcaWineBridge service has announced itself (its flag file inside
-        the prefix appeared) and the stdio pipe agents have been spawned,
-        and stdout hits EOF when the supervisor leaves (prefix closing,
-        client gone, or a signal). There is deliberately NO give-up
-        timeout in between: the service may start long before or after
-        the supervisor does (services.exe auto-starts it at wineserver
-        boot — nothing starts it manually), so this reader simply
-        activates the bridge whenever the spawn happens — two seconds or
-        two minutes later. The 2 s sleep in the connect loop below is a
-        background retry between attempts, not a deadline: nothing fails
-        on it.
+        The supervisor writes a single ``READY`` line the moment the stdio
+        pipe agents have been spawned (immediately after its socket is
+        bound — there is no service and nothing to wait for), and stdout
+        hits EOF when the supervisor leaves (its children died — prefix
+        closing — or a signal). There is deliberately NO give-up timeout
+        anywhere: the reader blocks on a kernel event, never on a timed
+        loop. The 2 s sleep in the connect loop below is a background
+        retry between attempts, not a deadline: nothing fails on it.
         """
         assert proc.stdout is not None
         try:
@@ -1583,121 +1503,75 @@ class WineBridge(Extension):
             time.sleep(2.0)
         _debug_log(f"supervisor gone before the reader connected sock={info.sock_path}")
 
-    def _wineserver_for(self, wine_cmd: str) -> str:
-        """The wineserver binary belonging to the chosen wine command.
-
-        ``wineserver`` is a host binary, not a Windows exe, so it cannot be
-        run as ``<wine> wineserver``; it sits next to the loader (Proton:
-        files/bin/wineserver). umu-run is a script — fall back to PATH.
-        """
-        sibling = os.path.join(os.path.dirname(os.path.abspath(wine_cmd)), "wineserver")
-        if os.path.exists(sibling):
-            return sibling
-        return shutil.which("wineserver") or "wineserver"
-
-    def _ensure_service(
+    def _remove_legacy_service(
         self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]
-    ) -> str:
-        """Register the agent as a Windows service inside this prefix (once).
+    ) -> None:
+        """Delete the pre-0.14 OrcaWineBridge Windows-service registration (once).
 
-        Returns "registered" when the prefix already carries the
-        OrcaWineBridge service, "installed" when this call installed it (the
-        caller then shuts the prefix down once so the registration commits),
-        and "failed" when the service path is unavailable (agent not staged,
-        wine command failed). There is no spawn fallback: the service is the
-        bridge's one and only starter, so "failed" simply keeps the bridge
-        down until the next window focus retries the install.
+        Older versions registered the agent as a real Windows service in the
+        prefix (HKLM\\System\\CurrentControlSet\\Services\\OrcaWineBridge,
+        Start=auto) and trusted services.exe to auto-start it at every
+        wineserver boot. Wine's services.exe does not do that reliably
+        (Proton sometimes ran the service, sometimes not — the bridge came
+        up late or never, and the net-start fallback that papered over it
+        was one more racer). This version has NO service anywhere: the
+        Linux supervisor spawns the agents itself, before the game. The
+        leftover registration would make services.exe start stray agent
+        processes at every boot (the agent refuses to run without stdio
+        pipes, but the attempts are noise), so the key is deleted once per
+        prefix through the live registry — `wine reg delete` — and the
+        stale announcement flag is removed with it.
         """
-        if _service_registered(info.wine_prefix):
-            return "registered"
-        sys32 = os.path.join(info.wine_prefix, "drive_c", "windows", "system32",
-                             "wine-a11y-bridge.exe")
-        syswow = os.path.join(info.wine_prefix, "drive_c", "windows", "syswow64",
-                              "wine-a11y-bridge32.exe")
-        if os.path.isfile(sys32):
-            agent_win_path = "C:\\windows\\system32\\wine-a11y-bridge.exe"
-        elif os.path.isfile(syswow):
-            agent_win_path = "C:\\windows\\syswow64\\wine-a11y-bridge32.exe"
-        else:
-            _debug_log(f"service install skipped: agent not staged in {info.wine_prefix}")
-            return "failed"
-        cmd = [wine_cmd, agent_win_path, "--service-install", "--sock", info.sock_path]
+        key = os.path.realpath(info.wine_prefix)
+        if key in _LEGACY_REMOVAL_DONE:
+            return
+        if not _legacy_service_registered(info.wine_prefix):
+            _LEGACY_REMOVAL_DONE.add(key)
+            return
+        _debug_log(f"legacy service found in {info.wine_prefix} — deleting registration")
         try:
-            run = subprocess.run(cmd, env=env, capture_output=True, timeout=45)
-        except (OSError, subprocess.SubprocessError) as error:
-            _debug_log(f"service install failed prefix={info.wine_prefix} err={error!r}")
-            return "failed"
-        err_tail = (run.stderr or b"").decode("utf-8", "replace").strip()[-300:]
-        _debug_log(
-            f"service install rc={run.returncode} prefix={info.wine_prefix} out={err_tail!r}"
-        )
-        if run.returncode != 0:
-            log.warning(
-                "WineBridge: service install failed in %s (rc=%s)%s",
-                info.wine_prefix,
-                run.returncode,
-                f": {err_tail}" if err_tail else "",
+            run = subprocess.run(
+                [wine_cmd, "reg", "delete",
+                 "HKLM\\System\\CurrentControlSet\\Services\\" + _SERVICE_NAME, "/f"],
+                env=env, capture_output=True, timeout=30,
             )
-            return "failed"
-        _SERVICE_CACHE[os.path.realpath(info.wine_prefix)] = True
-        log.info("WineBridge: OrcaWineBridge service installed in %s", info.wine_prefix)
-        return "installed"
-
-    def _close_prefix(self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str]) -> None:
-        """Shut the WHOLE prefix down once so the service registration commits.
-
-        Deliberate one-time cost per prefix (the user's design): the first
-        time a prefix is bridged it installs the service and then closes the
-        prefix — the running game ends, and its NEXT launch starts with the
-        service already up, before the game. wineserver flushes its registry
-        to system.reg on exit, which is what makes the CreateService entry
-        durable; while the prefix stays open, an uncommitted registry entry
-        could be lost.
-        """
-        log.warning(
-            "WineBridge: closing prefix %s once to commit the service — relaunch the game",
-            info.wine_prefix,
-        )
-        _debug_log(f"prefix close begin {info.wine_prefix}")
-        self._clients.pop(info.wine_prefix, None)
-        self._kill_supervisor(info.wine_prefix)
-        shutdown_env = dict(env)
-        shutdown_env["WINEPREFIX"] = info.wine_prefix
-        try:
-            subprocess.run(
-                [wine_cmd, "wineboot", "--shutdown"],
-                env=shutdown_env, capture_output=True, timeout=30,
+            tail = (run.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+            _debug_log(f"legacy service delete rc={run.returncode} out={tail!r}")
+            if run.returncode != 0:
+                return  # leave it uncached; the next focus retries
+            log.info(
+                "WineBridge: legacy OrcaWineBridge service registration removed "
+                "from %s", info.wine_prefix,
             )
         except (OSError, subprocess.SubprocessError) as error:
-            _debug_log(f"prefix close wineboot err={error!r}")
+            _debug_log(f"legacy service delete failed: {error!r}")
+            return  # retry on the next focus
+        # The stale announcement flag the old service wrote is pure noise now.
+        stale_flag = os.path.join(info.wine_prefix, "drive_c", "windows",
+                                  "orca-bridge-svc.flag")
         try:
-            subprocess.run(
-                [self._wineserver_for(wine_cmd), "-k"],
-                env=shutdown_env, capture_output=True, timeout=20,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            _debug_log(f"prefix close wineserver -k err={error!r}")
-        _debug_log(f"prefix close done {info.wine_prefix}")
+            os.remove(stale_flag)
+        except OSError:
+            pass
+        _LEGACY_REMOVAL_DONE.add(key)
 
     def _launch_supervisor(
         self, info: WineProcessInfo, wine_cmd: str, env: dict[str, str],
     ) -> WineBridgeClient | None:
-        """Start the Linux supervisor for this prefix — event-driven, no timeout.
+        """Start the Linux supervisor for this prefix — the agents spawn at once.
 
         The supervisor owns the AF_UNIX socket (Linux-side only — the Orca
         extension is its only peer) and spawns the agents ITSELF as stdio
-        pipe children (`wine <agent> --stdio`, the v0.9 transport) the
-        moment the OrcaWineBridge service announces itself through its flag
-        file inside the prefix. The service may start long before or after
-        this supervisor does, so there is deliberately NO deadline anywhere
-        (the old 15 s grace window that killed healthy waits is gone). This
-        method does not block the focus event either: a daemon reader
-        thread waits for the supervisor's READY line (emitted the moment
-        the service flag appeared and the agents spawned) and connects the
-        client then; the next window focus picks the connected client up
-        through the cached-client / socket-probe paths. The service's
-        diagnostic log inside the prefix is mirrored into the bridge log
-        via --diag, so one file answers "why has nothing spawned yet".
+        pipe children (`wine <agent> --stdio`, the v0.9 transport)
+        IMMEDIATELY after binding the socket — no service, no flag, nothing
+        to wait for. This method does not block the focus event either: a
+        daemon reader thread waits for the supervisor's READY line (emitted
+        the moment the agents are spawned — effectively instantly) and
+        connects the client then; the next window focus picks the connected
+        client up through the cached-client / socket-probe paths. Because
+        the supervisor is launched on prefix focus — before the game's UIA
+        clients exist — the bridge is up before the game, every single
+        time, with no services.exe anywhere to race.
         """
         proc = self._procs.get(info.wine_prefix)
         if proc is not None and proc.poll() is None:
@@ -1709,8 +1583,7 @@ class WineBridge(Extension):
         env = dict(env)
         env["WINELOADER"] = wine_cmd
         sock_cmd = [_SOCK_BIN, "--sock", info.sock_path,
-                    "--wine", wine_cmd,
-                    "--svc-flag", _svc_flag_path(info.wine_prefix)]
+                    "--wine", wine_cmd]
         if os.path.isfile(sys32):
             sock_cmd += ["--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
         if os.path.isfile(syswow):
@@ -1719,9 +1592,6 @@ class WineBridge(Extension):
             _debug_log(f"launch skipped: no staged agent in {info.wine_prefix}")
             return None
         sock_cmd += ["--log", debug_log_path()]
-        diag = _agent_diag_path(info.wine_prefix)
-        if diag:
-            sock_cmd += ["--diag", diag]
         try:
             # stdout is the supervisor's one-line READY channel; stderr
             # goes to the bridge log alongside the supervisor trace and
@@ -1734,8 +1604,8 @@ class WineBridge(Extension):
             log_fh.close()
             self._procs[info.wine_prefix] = proc
             log.info("WineBridge: launched sock supervisor pid=%s wine=%s on %s "
-                     "(stdio-pipe agents; event-driven wait for the service flag, "
-                     "no timeout)", proc.pid, wine_cmd, info.sock_path)
+                     "(stdio-pipe agents spawn immediately — no service, no wait)",
+                     proc.pid, wine_cmd, info.sock_path)
         except OSError as error:
             log.warning("WineBridge: failed to launch supervisor: %s", error)
             _debug_log(f"launch popen-failed err={error}")

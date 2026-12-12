@@ -26,7 +26,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "bridge.h"
-#include <winsvc.h>
 #include <tlhelp32.h>
 #include <stdarg.h>
 
@@ -37,27 +36,18 @@ static HANDLE g_ctrl_ring_map = NULL;
 
 static HANDLE g_stdin_handle = INVALID_HANDLE_VALUE;
 static HANDLE g_stdout_handle = INVALID_HANDLE_VALUE;
-/* --- Service-mode state ---------------------------------------------------
+/* --- Start-mode contract ---------------------------------------------------
  *
- * --service: this process was started by the prefix's own services.exe (it
- * is registered as a real Windows service, rpc-bridge style). It is ONLY a
- * beacon: it announces the bridge's presence by writing a small flag file
- * inside the prefix — that flag IS the service's message and the Linux
- * supervisor's event-driven spawn trigger — it runs the prefix-idle watcher
- * so the prefix can close when the game is gone, and it deletes the flag on
- * the way out. It never spawns agents and never touches sockets: the agents
- * are spawned by the LINUX supervisor as stdio pipe children (the v0.9
- * transport), so the AF_UNIX socket stays Linux-side only. --sock <path> is
- * recorded for the flag content and diagnostics. */
-static char g_sock_path[1080] = "";      /* Linux AF_UNIX path the supervisor binds */
-static int g_service_mode = 0;           /* started by services.exe */
-static int g_install_requested = 0;      /* --service-install: register and exit */
-static int g_remove_requested = 0;       /* --service-remove: stop and delete */
-static volatile LONG g_service_stop = 0; /* SCM stop / prefix-idle shutdown */
-static SERVICE_STATUS_HANDLE g_svc_handle = 0;
-static SERVICE_STATUS g_svc_status;
-static HANDLE g_svc_stop_event = NULL;   /* named event the service signals */
-/* Service-layer entry points, defined near the end of this file. */
+ * This agent has NO service mode and NO manual start path of any kind. It
+ * runs ONLY when the Linux supervisor (wine-a11y-sock) spawns it as a
+ * stdio pipe child — `wine <agent>.exe --stdio` (fork + pipe2 + dup2 +
+ * execvp). main() enforces the contract: if stdin is not a pipe, the
+ * process exits at once, so a leftover services.exe registration from
+ * older versions, an explorer double-click or any other stray launch can
+ * never race the real agent for the single-instance mutex or the prefix's
+ * UIA hooks. The race-free start-up that comes up BEFORE the game is the
+ * supervisor's spawn — nothing else exists to start this agent. */
+/* Prefix-idle watcher entry point, defined near the end of this file. */
 static DWORD WINAPI idle_watch_thread_proc(LPVOID arg);
 
 static HANDLE g_inst_mutex = NULL;       /* single-instance mutex (stdio mode) */
@@ -1235,7 +1225,7 @@ static void agent_run(void) {
     }
 }
 
-/* Teardown shared by the stdio, direct-link and service modes. */
+/* Teardown for the stdio agent. */
 static void agent_cleanup(void) {
     g_running = 0;
 #ifndef AGENT_NO_RPC
@@ -1274,10 +1264,8 @@ static wchar_t g_diag_path_w[MAX_PATH] = L"";
 
 static const char *diag_role(void) {
 #ifdef _WIN64
-    if (g_service_mode) return "service-beacon-64";
     return "agent64";
 #else
-    if (g_service_mode) return "service-beacon-32";
     return "agent32";
 #endif
 }
@@ -1303,268 +1291,22 @@ static void setup_diag_path(void) {
     /* The diag log lives at C:\agent-diag.log — the root of drive_c, which
      * is always writable in every Wine/Proton/CrossOver prefix. On the
      * Linux side this is <prefix>/drive_c/agent-diag.log. The log records
-     * every service start, flag write, and error — it is the user's primary
-     * diagnostic inside the prefix. */
+     * every agent start, spawn-mode check, and error — it is the user's
+     * primary diagnostic inside the prefix. */
     _snwprintf(g_diag_path_w, MAX_PATH - 1, L"C:\\agent-diag.log");
     g_diag_path_w[MAX_PATH - 1] = L'\0';
 }
 
-/* --- Windows service plumbing (rpc-bridge + BlindGameTalk pattern) --------
- *
- * --service-install registers the running agent executable as an auto-start
- * service in THIS prefix (CreateService -> HKLM\System\CurrentControlSet\
- * Services\OrcaWineBridge); installing over an older copy repairs the
- * registered ImagePath and keeps Start=2, and --service-remove stops and
- * deletes it again. The prefix's own services.exe starts the service the
- * next time wineserver boots — before any game process exists — which is
- * exactly what makes Proton, Bottles, Lutris and CrossOver prefixes behave
- * like plain .wine. The service is started ONLY by services.exe auto-start
- * (Start=2): there is no manual-start path anywhere.
- *
- * The service process is ONLY a beacon: it writes the service flag file
- * inside the prefix the moment it comes up — that flag IS the service's
- * message, and the Linux supervisor's event-driven wait triggers the stdio
- * pipe agent spawn (the v0.9 transport) on it. It runs the prefix-idle
- * watcher itself; when the last game is gone it deletes the flag — the
- * supervisor sees the flag disappear and takes its agents down, so
- * wineserver and the prefix can shut down. The service never spawns
- * children and never opens a socket.
- *
- * Stopping: SCM stop, prefix shutdown and the idle watcher all converge
- * through the named "Local\OrcaWineBridgeSvcStop" event; the flag is
- * cleared before SERVICE_STOPPED is reported, so closing the game lets the
- * prefix (and the wineserver) shut down.
- */
-
-static const wchar_t WBR_SVC_STOP_EVENT[] = L"Local\\OrcaWineBridgeSvcStop";
-
-static DWORD WINAPI service_handler_ex(DWORD control, DWORD evtype, LPVOID evdata, LPVOID ctx) {
-    (void)evtype; (void)evdata; (void)ctx;
-    switch (control) {
-        case SERVICE_CONTROL_STOP:
-        case SERVICE_CONTROL_SHUTDOWN:
-            InterlockedExchange(&g_service_stop, 1);
-            if (g_svc_stop_event) SetEvent(g_svc_stop_event);
-            if (g_svc_handle) {
-                g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
-                g_svc_status.dwWaitHint = 30000;
-                SetServiceStatus(g_svc_handle, &g_svc_status);
-            }
-            return NO_ERROR;
-        default:
-            return NO_ERROR;
-    }
-}
-
-static void report_svc_state(DWORD state) {
-    if (!g_svc_handle) return;
-    g_svc_status.dwCurrentState = state;
-    SetServiceStatus(g_svc_handle, &g_svc_status);
-}
-
-/* The service's announcement flag: a small file written INSIDE the prefix
- * (drive_c\windows\orca-bridge-svc.flag, derived from this exe's own
- * location so system32 and syswow64 installs both land in the same
- * windows directory). Its existence IS the "service is up" message the
- * Linux supervisor's event-driven wait triggers on; deleting it is the
- * "prefix closing" message. Contents are informational only. */
-static wchar_t g_svc_flag_path_w[MAX_PATH] = L"";
-
-static BOOL svc_flag_path_init(void) {
-    if (g_svc_flag_path_w[0]) return TRUE;
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return FALSE;
-    wchar_t *cut = NULL;
-    for (wchar_t *p = exe; (p = wcschr(p, L'\\')) != NULL; p++) {
-        if (_wcsnicmp(p, L"\\system32", 9) == 0 || _wcsnicmp(p, L"\\syswow64", 9) == 0) {
-            cut = p;
-        }
-    }
-    if (cut) *cut = L'\0';
-    else {
-        wchar_t *slash = wcsrchr(exe, L'\\');
-        if (!slash) return FALSE;
-        *slash = L'\0';
-    }
-    _snwprintf(g_svc_flag_path_w, MAX_PATH - 1, L"%s\\orca-bridge-svc.flag", exe);
-    g_svc_flag_path_w[MAX_PATH - 1] = L'\0';
-    return TRUE;
-}
-
-static BOOL svc_flag_write(void) {
-    if (!svc_flag_path_init()) return FALSE;
-    FILE *f = _wfopen(g_svc_flag_path_w, L"w");
-    if (!f) return FALSE;
-    fprintf(f, "ORCA-WINE-BRIDGE-SERVICE\nsock=%s\nversion=%s\npid=%lu\n",
-            g_sock_path, BRIDGE_VERSION, (unsigned long)GetCurrentProcessId());
-    fclose(f);
-    diag_log("service flag written (%ls)", g_svc_flag_path_w);
-    return TRUE;
-}
-
-static void svc_flag_clear(void) {
-    if (!g_svc_flag_path_w[0]) return;
-    DeleteFileW(g_svc_flag_path_w);
-    diag_log("service flag cleared (%ls)", g_svc_flag_path_w);
-}
-
-static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
-    (void)argc; (void)argv;
-    g_svc_handle = RegisterServiceCtrlHandlerExW(L"OrcaWineBridge", service_handler_ex, NULL);
-    if (!g_svc_handle) {
-        diag_log("service: RegisterServiceCtrlHandlerEx FAILED %lu", (unsigned long)GetLastError());
-        return;
-    }
-    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    g_svc_status.dwServiceSpecificExitCode = 0;
-    g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
-    g_svc_status.dwWaitHint = 10000;
-    report_svc_state(SERVICE_START_PENDING);
-
-    g_svc_stop_event = CreateEventW(NULL, TRUE, FALSE, WBR_SVC_STOP_EVENT);
-    diag_log("service starting (services.exe) — beacon mode, no children, no sockets");
-
-    /* Announce the bridge: write the service flag INSIDE the prefix. This
-     * flag IS the service's message to the Linux supervisor — the moment it
-     * appears, the supervisor spawns the stdio pipe agents (the v0.9
-     * transport). services.exe auto-started us at wineserver boot, so in
-     * the usual case the flag is on disk long before any supervisor runs.
-     * If the flag write fails (e.g. system32 is read-only in a Proton
-     * prefix), try C:\windows\ as a fallback. */
-    if (!svc_flag_write()) {
-        DWORD err = GetLastError();
-        diag_log("service: flag write failed in system32 (err=%lu), trying C:\\windows\\", (unsigned long)err);
-        /* Reinit the flag path to C:\windows\ */
-        _snwprintf(g_svc_flag_path_w, MAX_PATH - 1, L"C:\\windows\\orca-bridge-svc.flag");
-        g_svc_flag_path_w[MAX_PATH - 1] = L'\0';
-        if (!svc_flag_write()) {
-            diag_log("service: flag write FAILED in C:\\windows\\ too (err=%lu)", (unsigned long)GetLastError());
-        }
-    }
-    report_svc_state(SERVICE_RUNNING);
-    diag_log("service running (state=SERVICE_RUNNING)");
-
-    /* The service runs the prefix-idle watcher itself now (it has no agent
-     * children): when the last game is gone the watcher fires the same
-     * named stop event an SCM stop uses, the flag is deleted, and the
-     * supervisor — which watches the flag — takes its agents down too. */
-    HANDLE idle_thread = CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
-    (void)idle_thread;
-    WaitForSingleObject(g_svc_stop_event, INFINITE);
-    diag_log("service stopping (stop event / prefix idle)");
-
-    svc_flag_clear();
-    if (g_svc_stop_event) {
-        CloseHandle(g_svc_stop_event);
-        g_svc_stop_event = NULL;
-    }
-    g_svc_status.dwServiceSpecificExitCode = 0;
-    report_svc_state(SERVICE_STOPPED);
-}
-
-static int service_install(void) {
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) {
-        fprintf(stderr, "wine-a11y-bridge: GetModuleFileName failed %lu\n", (unsigned long)GetLastError());
-        fflush(stderr);
-        return 2;
-    }
-    wchar_t sock_w[512];
-    MultiByteToWideChar(CP_UTF8, 0, g_sock_path, -1, sock_w, 512);
-    wchar_t image[2200];
-    _snwprintf(image, 2199, L"\"%s\" --service --sock \"%s\"", exe, sock_w);
-    image[2199] = L'\0';
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
-    if (!scm) {
-        fprintf(stderr, "wine-a11y-bridge: OpenSCManager failed %lu\n", (unsigned long)GetLastError());
-        fflush(stderr);
-        return 2;
-    }
-    SC_HANDLE svc = CreateServiceW(scm, L"OrcaWineBridge",
-                                   L"Orca Wine Accessibility Bridge",
-                                   SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
-                                   SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                   image, NULL, NULL, NULL, NULL, NULL);
-    if (!svc) {
-        DWORD err = GetLastError();
-        if (err == ERROR_SERVICE_EXISTS) {
-            /* Repair, exactly like the reference's --install-service: an
-             * older install may point at a stale agent path or a lost
-             * --sock argument — re-point the ImagePath, keep Start=2. */
-            SC_HANDLE old = OpenServiceW(scm, L"OrcaWineBridge", SERVICE_CHANGE_CONFIG);
-            if (old && ChangeServiceConfigW(old, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
-                                            SERVICE_NO_CHANGE, image, NULL, NULL,
-                                            NULL, NULL, NULL, NULL)) {
-                CloseServiceHandle(old);
-                fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service repaired (auto start)\n");
-                fflush(stderr);
-                CloseServiceHandle(scm);
-                return 0;
-            }
-            fprintf(stderr, "wine-a11y-bridge: service exists; repair failed %lu\n",
-                    (unsigned long)GetLastError());
-            fflush(stderr);
-            CloseServiceHandle(scm);
-            return 0;
-        }
-        CloseServiceHandle(scm);
-        fprintf(stderr, "wine-a11y-bridge: CreateService failed %lu\n", (unsigned long)err);
-        fflush(stderr);
-        return 3;
-    }
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    diag_log("service installed (auto start): %ls", image);
-    fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service installed (auto start)\n");
-    fflush(stderr);
-    return 0;
-}
-
-/* --service-remove: stop (best effort) and delete the service. */
-static int service_remove(void) {
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
-    if (!scm) {
-        fprintf(stderr, "wine-a11y-bridge: OpenSCManager failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-        return 2;
-    }
-    SC_HANDLE svc = OpenServiceW(scm, L"OrcaWineBridge", SERVICE_STOP | DELETE);
-    if (!svc) {
-        fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service not installed\n");
-        fflush(stderr);
-        CloseServiceHandle(scm);
-        return 0;
-    }
-    SERVICE_STATUS st;
-    if (!ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
-        fprintf(stderr, "wine-a11y-bridge: service stop skipped (%lu)\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-    }
-    if (!DeleteService(svc)) {
-        fprintf(stderr, "wine-a11y-bridge: DeleteService failed %lu\n",
-                (unsigned long)GetLastError());
-        fflush(stderr);
-    } else {
-        fprintf(stderr, "wine-a11y-bridge: OrcaWineBridge service removed\n");
-        fflush(stderr);
-    }
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return 0;
-}
-
 /* --- Prefix-idle auto-stop ------------------------------------------------
  *
- * The service must NOT keep the prefix alive: when the user closes the game
+ * The agent must NOT keep the prefix alive: when the user closes the game
  * (Steam or any launcher), wineserver has to exit so the Proton prefix can
- * shut down. The watcher runs inside the SERVICE (the beacon) and
- * enumerates the prefix's processes every 5 s; when nothing but wine's own
- * system processes and the bridge agents remain for three consecutive
- * scans (after a 60 s boot grace), it fires the same named stop event an
- * SCM stop uses — the service deletes its flag and reports stopped, and
- * the Linux supervisor (watching the flag) exits with its agents. */
+ * shut down. The watcher runs inside the stdio agent and enumerates the
+ * prefix's processes every 5 s; when nothing but wine's own system
+ * processes and the bridge agents remain for three consecutive scans
+ * (after a 60 s boot grace), it ends this agent — the Linux supervisor
+ * sees the pipes close, reaps the child, and with no children left it
+ * exits too, so wineserver and the prefix can shut down cleanly. */
 
 static int exe_in_idle_allowlist(const char *exe) {
     static const char *const allow[] = {
@@ -1612,19 +1354,19 @@ static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
      * processes before the game appears. */
     Sleep(60000);
     int quiet = 0;
-    while (g_running && !g_service_stop) {
+    while (g_running) {
         Sleep(5000);
-        if (!g_running || g_service_stop) break;
+        if (!g_running) break;
         if (idle_non_system_processes() > 0) {
             quiet = 0;
             continue;
         }
         if (++quiet >= 3) {
-            fprintf(stderr, "wine-a11y-bridge: prefix idle — service exiting so the prefix can close\n");
+            fprintf(stderr, "wine-a11y-bridge: prefix idle — agent exiting so the prefix can close\n");
             fflush(stderr);
-            InterlockedExchange(&g_service_stop, 1);
+            diag_log("prefix idle — agent exiting so the prefix can close");
             g_running = 0;
-            if (g_svc_stop_event) SetEvent(g_svc_stop_event);
+            PostThreadMessageW(g_main_tid, WM_QUIT, 0, 0);
             break;
         }
     }
@@ -1632,47 +1374,31 @@ static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
 }
 
 int main(int argc, char **argv) {
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--service") == 0) {
-            g_service_mode = 1;
-        } else if (strcmp(argv[i], "--service-install") == 0) {
-            g_install_requested = 1;
-        } else if (strcmp(argv[i], "--service-remove") == 0) {
-            g_remove_requested = 1;
-        } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
-            snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
-        }
-    }
+    (void)argc; (void)argv;
     setup_diag_path();
-    if (g_install_requested) {
-        diag_log("service-install invoked (sock=%s)", g_sock_path);
-        return service_install();
-    }
-    if (g_remove_requested) {
-        diag_log("service-remove invoked");
-        return service_remove();
-    }
-    if (g_service_mode) {
-        SERVICE_TABLE_ENTRYW table[2];
-        table[0].lpServiceName = (LPWSTR)L"OrcaWineBridge";
-        table[0].lpServiceProc = service_main;
-        table[1].lpServiceName = NULL;
-        table[1].lpServiceProc = NULL;
-        if (!StartServiceCtrlDispatcherW(table)) {
-            diag_log("StartServiceCtrlDispatcher failed %lu", (unsigned long)GetLastError());
-            fprintf(stderr, "wine-a11y-bridge: StartServiceCtrlDispatcher failed %lu\n",
-                    (unsigned long)GetLastError());
-            fflush(stderr);
-            return 1;
-        }
+    /* Start-mode contract: ONLY the Linux supervisor's stdio spawn may run
+     * this agent. stdin must be a pipe — anything else that starts it (a
+     * leftover services.exe registration from an older version, an explorer
+     * double-click, a stray hand launch) exits at once, BEFORE it can race
+     * the real agent for the single-instance mutex or the prefix's UIA
+     * hooks. This is what makes the service-free design race-free: there
+     * is exactly one starter — the supervisor's spawn — and everything
+     * else cannot even begin to run. */
+    DWORD stdin_type = GetFileType(GetStdHandle(STD_INPUT_HANDLE));
+    if (stdin_type != FILE_TYPE_PIPE) {
+        diag_log("not spawned over stdio pipes (stdin type=%lu) — exiting",
+                 (unsigned long)stdin_type);
+        fprintf(stderr, "wine-a11y-bridge: not spawned over stdio pipes by the supervisor — exiting\n");
+        fflush(stderr);
         return 0;
     }
+    diag_log("agent starting (spawned by the supervisor over stdio pipes)");
     /* agent_init can transiently fail (a same-bitness instance still holds
      * the single-instance mutex while it exits). Retrying instead of
-     * exiting keeps the service alive — one lost race must not leave the
-     * prefix without a bridge until the next wineserver boot. */
+     * exiting keeps the bridge alive — one lost race must not leave the
+     * prefix without an agent until the next spawn. */
     int inited = 0;
-    for (int tries = 0; tries < 45 && !g_service_stop; tries++) {
+    for (int tries = 0; tries < 45; tries++) {
         if (agent_init()) {
             inited = 1;
             break;
@@ -1684,6 +1410,11 @@ int main(int argc, char **argv) {
         diag_log("agent_init never succeeded — exiting");
         return 0;
     }
+    /* The prefix-idle watcher runs inside the agent: when the last game is
+     * gone it ends this process, the supervisor sees the pipes close and
+     * exits with it, and the prefix (and the wineserver) can shut down. */
+    HANDLE idle_thread = CreateThread(NULL, 0, idle_watch_thread_proc, NULL, 0, NULL);
+    (void)idle_thread;
     agent_run();
     agent_cleanup();
     diag_log("agent exiting");

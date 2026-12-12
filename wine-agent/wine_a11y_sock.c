@@ -9,35 +9,32 @@
  * `wine <agent>.exe --stdio` itself (fork + pipe2 + dup2 + execvp), so the
  * agent's stdin carries requests and its stdout carries responses and
  * events. No AF_UNIX in ws2_32, no raw syscalls from a PE process, no
- * transport probing inside Wine — the v0.9 pipe transport that worked
- * everywhere, with the Windows service providing the start signal.
+ * transport probing inside Wine, and NO WINDOWS SERVICE ANYWHERE.
+ *
+ * Race-free by construction (user requirement): there is exactly ONE
+ * starter — this supervisor's spawn. Older versions registered the agent
+ * as a Windows service and waited for services.exe to announce it with a
+ * flag file; Wine's services.exe does not reliably auto-start it on every
+ * wineserver boot (Proton sometimes ran it, sometimes not), so the bridge
+ * could come up late or never — a race the service could never win. The
+ * extension launches this supervisor the moment a prefix window gets
+ * focus, and the agents are spawned immediately: before the game's UIA
+ * clients exist, every single time, with nothing else able to start an
+ * agent (the agent itself exits at once unless stdin is a pipe).
  *
  * Event-driven lifetime, no timeouts (user requirement):
  *
- *   1. The supervisor binds the socket and waits for the OrcaWineBridge
- *      service's announcement: the service (auto-started by services.exe
- *      at wineserver boot, Start=2) writes a small flag file inside the
- *      prefix (--svc-flag path) when it comes up. That flag IS the
- *      service's message — the supervisor polls for it in its event loop
- *      and the moment it appears, the agents are spawned as stdio pipe
- *      children. If the service started long before (usual case) the flag
- *      is already there and the spawn happens on the first loop round; if
- *      it has not started yet, the supervisor simply keeps waiting —
- *      there is deliberately NO deadline (the 15 s grace-window bug).
+ *   1. The supervisor binds the socket, spawns the agents IMMEDIATELY
+ *      (nothing to wait for — no flag, no service), and emits READY. The
+ *      extension's reader blocks on a kernel event and connects right
+ *      after.
  *
- *   2. READY is written to stdout the moment the children are spawned, so
- *      the extension's reader blocks on a kernel event, never on a timed
- *      loop, and connects its socket client right after.
- *
- *   3. Exits are real events only: the service flag disappears (the
- *      service's idle watcher decided the prefix is closing — the
- *      supervisor goes with it and takes its children down), all children
- *      died (wineserver shut the prefix down; pipe EOF reaps them), a
- *      client linked and then left before any flag ever appeared (that
- *      extension reader is gone), or SIGTERM/SIGINT. While it waits for
- *      the flag it mirrors the service's diagnostic log (--diag, written
- *      inside the prefix) into its own log, so one file shows exactly why
- *      nothing has spawned yet.
+ *   2. Exits are real events only: all children died (wineserver shut the
+ *      prefix down — the agents' own prefix-idle watcher fires when the
+ *      last game is gone and closes the prefix) or SIGTERM/SIGINT. A
+ *      client connecting or leaving never ends it: Orca may reconnect or
+ *      probe, and the extension explicitly terminates the supervisor it
+ *      owns when it replaces an outdated bridge.
  *
  * Routing: requests from the client fan out to every live child's stdin;
  * responses come back by request id (the client is strictly sequential),
@@ -68,7 +65,6 @@
 #define MAX_CHILDREN 4
 #define LINEBUF_SZ 32768
 #define NULL_HOLD_MS 600
-#define DIAG_POLL_MS 2000
 
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_log = NULL;
@@ -95,28 +91,6 @@ static void log_line(const char *fmt, ...) {
 
 static void log_errno(const char *what) {
     log_line("%s failed: %s", what, strerror(errno));
-}
-
-/* Mirrors the service's diagnostic log into the supervisor log while the
- * supervisor waits for the service flag: the service appends its own lines
- * (mode, flag write, idle exit) inside the prefix, and this side copies
- * every new line over, so one log answers "why has nothing spawned yet". */
-static void mirror_diag(const char *diag_path, long long *offset) {
-    if (!diag_path || !g_log) return;
-    FILE *fh = fopen(diag_path, "r");
-    if (!fh) return;
-    char line[512];
-    long long pos = 0;
-    while (fgets(line, sizeof(line), fh)) {
-        size_t len = strlen(line);
-        pos += (long long)len;
-        if (pos <= *offset) continue; /* already mirrored */
-        size_t l = strlen(line);
-        while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = 0;
-        if (l > 0) log_line("agent-diag: %s", line);
-    }
-    fclose(fh);
-    *offset = pos;
 }
 
 static void on_signal(int sig) {
@@ -241,7 +215,6 @@ static int g_nchildren = 0;
 static char g_wine_bin[4096] = "wine";
 static char g_agent_exe[2048] = "";    /* Windows path, resolved by wine */
 static char g_agent32_exe[2048] = "";  /* Windows path, resolved by wine */
-static char g_svc_flag[4096] = "";     /* the service's announcement file */
 
 static void spawn_child(const char *agent_exe) {
     int to_wine[2], from_wine[2];
@@ -363,16 +336,6 @@ static void kill_children(void) {
     }
 }
 
-/* The service's announcement: the flag file exists while the
- * OrcaWineBridge Windows service is up, and its removal is the service
- * saying the prefix is closing. Presence spawns the agents; absence
- * (after a spawn) shuts the supervisor down. */
-static int svc_flag_present(void) {
-    if (g_svc_flag[0] == 0) return 0;
-    struct stat st;
-    return stat(g_svc_flag, &st) == 0;
-}
-
 /* --- socket clients --------------------------------------------------------
  *
  * The ONLY socket peers are Orca extension clients (the AF_UNIX socket is
@@ -387,16 +350,7 @@ typedef struct {
 static Conn g_conns[MAX_CONNS];
 static int g_nconns = 0;
 static int g_client_fd = -1;
-static int g_had_client = 0;     /* any extension client ever linked */
-static long long g_last_diag_ms = 0; /* last diagnostic-log mirror poll */
 static int g_ready_sent = 0;
-
-static int any_client_link(void) {
-    for (int i = 0; i < g_nconns; i++) {
-        if (g_conns[i].fd >= 0) return 1;
-    }
-    return 0;
-}
 
 static void emit_ready(void) {
     if (g_ready_sent) return;
@@ -516,39 +470,31 @@ static void child_line_sink(const char *line, void *ctx) {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s --sock <path> --svc-flag <flag-file> --wine <wine_bin>"
-            " --agent <agent64.exe> [--agent32 <agent32.exe>] [--log <file>]"
-            " [--diag <file>]\n"
+            "Usage: %s --sock <path> --wine <wine_bin>"
+            " --agent <agent64.exe> [--agent32 <agent32.exe>] [--log <file>]\n"
             "  The AF_UNIX socket is Linux-side only (the Orca extension is its\n"
             "  only peer). The agents are spawned by this supervisor as stdio\n"
-            "  pipe children (`wine <agent> --stdio` — the v0.9 transport) the\n"
-            "  moment the OrcaWineBridge service announces itself by creating\n"
-            "  the --svc-flag file inside the prefix. The wait for the flag has\n"
-            "  NO timeout; exits are events only: flag gone (prefix closing),\n"
-            "  all children dead, a client leaving before any flag appeared, or\n"
-            "  a signal. --diag mirrors the service's diagnostic log.\n", prog);
+            "  pipe children (`wine <agent> --stdio` — the v0.9 transport)\n"
+            "  IMMEDIATELY after the socket is bound — no service, no flag,\n"
+            "  nothing to wait for. Exits are events only: all children dead\n"
+            "  (wineserver shut the prefix down) or a signal.\n", prog);
 }
 
 int main(int argc, char **argv) {
     const char *sock_path = NULL;
     const char *log_path = NULL;
-    const char *diag_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
-        } else if (strcmp(argv[i], "--diag") == 0 && i + 1 < argc) {
-            diag_path = argv[++i];
         } else if (strcmp(argv[i], "--wine") == 0 && i + 1 < argc) {
             snprintf(g_wine_bin, sizeof(g_wine_bin), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--agent") == 0 && i + 1 < argc) {
             snprintf(g_agent_exe, sizeof(g_agent_exe), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--agent32") == 0 && i + 1 < argc) {
             snprintf(g_agent32_exe, sizeof(g_agent32_exe), "%s", argv[++i]);
-        } else if (strcmp(argv[i], "--svc-flag") == 0 && i + 1 < argc) {
-            snprintf(g_svc_flag, sizeof(g_svc_flag), "%s", argv[++i]);
         }
     }
 
@@ -562,14 +508,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!sock_path || g_svc_flag[0] == 0 ||
-        (g_agent_exe[0] == 0 && g_agent32_exe[0] == 0)) {
+    if (!sock_path || (g_agent_exe[0] == 0 && g_agent32_exe[0] == 0)) {
         usage(argv[0]);
         return 1;
     }
-    log_line("supervisor up sock=%s (stdio-pipe agents, v0.9 transport; waiting for the "
-             "OrcaWineBridge service flag — event-driven, no timeout; nothing links "
-             "into the socket)",
+    log_line("supervisor up sock=%s (stdio-pipe agents, v0.9 transport; spawning "
+             "immediately — no service, no flag, no wait; nothing links into the "
+             "socket)",
              sock_path);
 
     struct sockaddr_un addr;
@@ -627,10 +572,23 @@ int main(int argc, char **argv) {
     }
     chmod(sock_path, 0600);
 
-    log_line("waiting for the OrcaWineBridge service flag (no timeout)");
-
-    long long diag_offset = 0;
-    int spawned = 0;
+    /* Spawn the agents IMMEDIATELY — the v0.9 order, race-free by
+     * construction: the extension launched this supervisor on prefix focus
+     * (BEFORE the game's UIA clients exist), so the agents are up before
+     * the game, every single time. No service, no flag, nothing to wait
+     * for; READY tells the extension's event-driven reader to connect. */
+    log_line("spawning agents over stdio pipes (no service anywhere)");
+    if (g_agent_exe[0] != 0) spawn_child(g_agent_exe);
+    if (g_agent32_exe[0] != 0) spawn_child(g_agent32_exe);
+    if (g_nchildren == 0 || !any_child_alive()) {
+        log_line("no agent could be spawned; exiting");
+        fprintf(stderr, "wine-a11y-sock: no agent could be spawned\n");
+        close(listen_fd);
+        unlink(sock_path);
+        close(lock_fd);
+        return 1;
+    }
+    emit_ready();
 
     while (!g_stop) {
         struct pollfd pfds[MAX_CONNS + MAX_CHILDREN + 1];
@@ -666,41 +624,6 @@ int main(int argc, char **argv) {
             flush_fallback();
         }
 
-        int flag_now = svc_flag_present();
-
-        /* The service's message: the flag appearing means the service is up
-         * (auto-started by services.exe — possibly long before, possibly
-         * only now). Spawn the agents as stdio pipe children right away;
-         * READY tells the extension's event-driven reader to connect. */
-        if (!spawned && flag_now) {
-            log_line("service flag seen (%s) — spawning agents over stdio pipes",
-                     g_svc_flag);
-            if (g_agent_exe[0] != 0) spawn_child(g_agent_exe);
-            if (g_agent32_exe[0] != 0) spawn_child(g_agent32_exe);
-            if (g_nchildren > 0 && any_child_alive()) {
-                spawned = 1;
-                emit_ready();
-            } else {
-                log_line("no agent could be spawned; exiting");
-                break;
-            }
-        }
-
-        /* The service's departure message: the flag disappearing means the
-         * service's idle watcher closed the prefix down — the supervisor
-         * goes with it (children are killed on the way out). */
-        if (spawned && !flag_now) {
-            log_line("service flag gone — prefix is closing; exiting");
-            break;
-        }
-
-        /* While the agents have not spawned yet, keep mirroring the
-         * service's diagnostic log (written inside the prefix) into ours. */
-        if (!spawned && diag_path && now_ms() - g_last_diag_ms >= DIAG_POLL_MS) {
-            g_last_diag_ms = now_ms();
-            mirror_diag(diag_path, &diag_offset);
-        }
-
         if (pfds[idx_listen].revents & POLLIN) {
             int cli = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cli >= 0) {
@@ -711,7 +634,6 @@ int main(int argc, char **argv) {
                     Conn *c = &g_conns[g_nconns++];
                     c->fd = cli;
                     c->in.len = 0;
-                    g_had_client = 1;
                     log_line("client link fd=%d", cli);
                     if (g_client_fd >= 0 && g_client_fd != c->fd) {
                         /* One client at a time: the newest Orca wins. */
@@ -767,21 +689,14 @@ int main(int argc, char **argv) {
         reap_children();
 
         /* Lifetime rules (all event-driven — there is deliberately no
-         * grace timeout):
-         *   - before the spawn: a client that leaves without the service
-         *     flag ever appearing means the extension reader that owned
-         *     this wait is gone;
-         *   - after the spawn: all children dead (wineserver shut the
-         *     prefix down) or the service flag gone (the service's idle
-         *     watcher closed the prefix) both mean the prefix is closing.
-         * No flag yet and no client at all is a perfectly healthy state —
-         * the service simply has not announced itself yet; keep waiting. */
-        if (spawned && !any_child_alive()) {
+         * grace timeout): all children dead means the prefix is closing
+         * (wineserver shut it down, or the agents' own prefix-idle watcher
+         * fired after the last game went away). A client connecting or
+         * leaving NEVER ends the supervisor: Orca may reconnect or probe,
+         * and the extension terminates the supervisor it owns explicitly
+         * when it replaces an outdated bridge. */
+        if (!any_child_alive()) {
             log_line("all agents gone; nothing left to supervise — exiting");
-            break;
-        }
-        if (!spawned && g_had_client && !any_client_link()) {
-            log_line("client left before the service announced itself — exiting");
             break;
         }
     }
