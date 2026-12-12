@@ -1300,12 +1300,12 @@ static void diag_log(const char *fmt, ...) {
 }
 
 static void setup_diag_path(void) {
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
-    wchar_t *slash = wcsrchr(exe, L'\\');
-    if (!slash) return;
-    *slash = L'\0';
-    _snwprintf(g_diag_path_w, MAX_PATH - 1, L"%s\\agent-diag.log", exe);
+    /* The diag log lives at C:\agent-diag.log — the root of drive_c, which
+     * is always writable in every Wine/Proton/CrossOver prefix. On the
+     * Linux side this is <prefix>/drive_c/agent-diag.log. The log records
+     * every service start, flag write, and error — it is the user's primary
+     * diagnostic inside the prefix. */
+    _snwprintf(g_diag_path_w, MAX_PATH - 1, L"C:\\agent-diag.log");
     g_diag_path_w[MAX_PATH - 1] = L'\0';
 }
 
@@ -1411,7 +1411,10 @@ static void svc_flag_clear(void) {
 static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
     (void)argc; (void)argv;
     g_svc_handle = RegisterServiceCtrlHandlerExW(L"OrcaWineBridge", service_handler_ex, NULL);
-    if (!g_svc_handle) return;
+    if (!g_svc_handle) {
+        diag_log("service: RegisterServiceCtrlHandlerEx FAILED %lu", (unsigned long)GetLastError());
+        return;
+    }
     g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_svc_status.dwServiceSpecificExitCode = 0;
     g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
@@ -1425,11 +1428,21 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
      * flag IS the service's message to the Linux supervisor — the moment it
      * appears, the supervisor spawns the stdio pipe agents (the v0.9
      * transport). services.exe auto-started us at wineserver boot, so in
-     * the usual case the flag is on disk long before any supervisor runs. */
+     * the usual case the flag is on disk long before any supervisor runs.
+     * If the flag write fails (e.g. system32 is read-only in a Proton
+     * prefix), try C:\windows\ as a fallback. */
     if (!svc_flag_write()) {
-        diag_log("service running: FLAG WRITE FAILED %lu", (unsigned long)GetLastError());
+        DWORD err = GetLastError();
+        diag_log("service: flag write failed in system32 (err=%lu), trying C:\\windows\\", (unsigned long)err);
+        /* Reinit the flag path to C:\windows\ */
+        _snwprintf(g_svc_flag_path_w, MAX_PATH - 1, L"C:\\windows\\orca-bridge-svc.flag");
+        g_svc_flag_path_w[MAX_PATH - 1] = L'\0';
+        if (!svc_flag_write()) {
+            diag_log("service: flag write FAILED in C:\\windows\\ too (err=%lu)", (unsigned long)GetLastError());
+        }
     }
     report_svc_state(SERVICE_RUNNING);
+    diag_log("service running (state=SERVICE_RUNNING)");
 
     /* The service runs the prefix-idle watcher itself now (it has no agent
      * children): when the last game is gone the watcher fires the same
