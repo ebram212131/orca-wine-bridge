@@ -1378,6 +1378,14 @@ static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
     return 0;
 }
 
+/* This agent's bitness — compile-time, so both agent builds share the
+ * hello check (the supervisor's hello states the bitness it intended). */
+#ifdef _WIN64
+#define AGENT_BITNESS 64
+#else
+#define AGENT_BITNESS 32
+#endif
+
 /* Read and verify the supervisor's hello — the first line the supervisor
  * writes over our stdin the moment it spawns us. ONLY the supervisor ever
  * writes bridge protocol into this pipe, so a verifiable first line proves
@@ -1405,7 +1413,7 @@ static BOOL read_supervisor_hello(HANDLE h) {
                 int bitness = find_json_int(line, "bitness", 0);
                 if (!find_json_str(line, "cmd", cmd, sizeof(cmd)) ||
                     strcmp(cmd, "hello") != 0 ||
-                    bitness != (_WIN64 ? 64 : 32)) {
+                    bitness != AGENT_BITNESS) {
                     return FALSE; /* someone else's bytes — not our supervisor */
                 }
                 return TRUE;
