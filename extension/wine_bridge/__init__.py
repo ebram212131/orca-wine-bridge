@@ -626,10 +626,10 @@ class WineBridge(Extension):
         "applications to Orca speech and braille."
     )
     VERSION = "0.15.0"
-    AUTHOR = "ashu-choudhury (original Linda add-on)"
-    ORGANIZATION = "linda-wine-bridge project"
-    COPYRIGHT = "2026 ashu-choudhury"
-    WEBSITE = "https://github.com/ashu-choudhury/linda-wine-bridge"
+    AUTHOR = "ashu-choudhury (original Linda add-on) ported to orca and improved by abc team"
+    ORGANIZATION = "abc team"
+    COPYRIGHT = "2026 ashu-choudhury improved and ported to orca by abc team"
+    WEBSITE = "https://github.com/ebram212131/orca-wine-bridge"
 
     def __init__(self) -> None:
         self._clients: dict[str, WineBridgeClient] = {}

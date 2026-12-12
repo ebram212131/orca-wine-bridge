@@ -363,5 +363,5 @@ Same fundamental limits as the original bridge:
 ## Credits
 
 - Original Linda/NVDA add-on and all Wine-side C code: **[ashu-choudhury](https://github.com/ashu-choudhury/linda-wine-bridge)**.
-- Orca 51 user-extension port: this repository (`wine_bridge` package; `__init__.py`, `presentation.py`, adapted `wine_env.py`).
+- Orca 51 user-extension port, improved and maintained by **abc team** — this fork: [ebram212131/orca-wine-bridge](https://github.com/ebram212131/orca-wine-bridge) (`wine_bridge` package; `__init__.py`, `presentation.py`, adapted `wine_env.py`).
 - Orca user-extension API by the Orca developers (Joanmarie Diggs / Igalia) — see `docs/user-extensions.md` in the Orca source.
