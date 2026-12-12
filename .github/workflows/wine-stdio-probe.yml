@@ -1,0 +1,112 @@
+name: Wine stdio probe (diagnostic)
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Reproduce the agent stdin type under real wine
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine64 gcc-mingw-w64-x86-64
+
+      - name: Build probe.exe and the host supervisor
+        run: |
+          set -euo pipefail
+          # The REAL supervisor from this tree — no reimplementation.
+          gcc -O2 -Wall -Wextra -D_GNU_SOURCE wine-agent/wine_a11y_sock.c -o wine-a11y-sock
+          # A GUI-subsystem probe that reports the handle types the agent
+          # would see — built exactly like the real agents (-mwindows).
+          cat > /tmp/probe.c <<'EOF'
+          #include <windows.h>
+          #include <stdio.h>
+          int WINAPI WinMain(HINSTANCE h, HINSTANCE p, LPSTR cl, int s)
+          {
+              (void)h; (void)p; (void)cl; (void)s;
+              HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+              HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+              FILE *f = fopen("C:\\agent-probe.log", "a");
+              if (f) {
+                  fprintf(f, "probe pid=%lu stdin=%p stdin_type=%lu stdout=%p stdout_type=%lu\n",
+                          (unsigned long)GetCurrentProcessId(),
+                          (void *)(UINT_PTR)in, (unsigned long)GetFileType(in),
+                          (void *)(UINT_PTR)out, (unsigned long)GetFileType(out));
+                  fclose(f);
+              }
+              Sleep(4000);
+              return 0;
+          }
+          EOF
+          x86_64-w64-mingw32-gcc -O2 -mwindows /tmp/probe.c -o /tmp/probe.exe
+          file /tmp/probe.exe
+          file wine-a11y-sock
+
+      - name: Init wine prefix
+        run: |
+          set -euo pipefail
+          export WINEPREFIX="$PWD/wtest-prefix"
+          export WINEDEBUG=-all
+          export HOME=/home/runner
+          WINEM="$(command -v wine || command -v wine64)"
+          echo "wine binary: $WINEM"
+          timeout 120 "$WINEM" wineboot -i || echo "wineboot rc=$? (continuing)"
+          mkdir -p "$WINEPREFIX/drive_c"
+          cp /tmp/probe.exe "$WINEPREFIX/drive_c/probe.exe"
+          echo "WINEM=$WINEM" >> "$GITHUB_ENV"
+          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+
+      - name: Scenario c — direct wine, stdin is an echo pipe
+        run: |
+          export WINEDEBUG=-all HOME=/home/runner
+          rm -f wtest-prefix/drive_c/agent-probe.log
+          echo hi | timeout 30 "$WINEM" 'C:\probe.exe' || echo "rc=$?"
+          echo "=== (c) direct wine, stdin=echo pipe (expect stdin_type=3) ==="
+          cat wtest-prefix/drive_c/agent-probe.log || echo "(no probe log)"
+
+      - name: Scenario e — direct wine, stdin CLOSED
+        run: |
+          export WINEDEBUG=-all HOME=/home/runner
+          rm -f wtest-prefix/drive_c/agent-probe.log
+          timeout 30 bash -c 'exec "$0" "$1" 0<&-' "$WINEM" 'C:\probe.exe' || echo "rc=$?"
+          echo "=== (e) direct wine, stdin CLOSED (which fd does wine open on 0?) ==="
+          cat wtest-prefix/drive_c/agent-probe.log || echo "(no probe log)"
+
+      - name: Scenario a — real supervisor, stdin=/dev/null
+        run: |
+          export WINEDEBUG=-all HOME=/home/runner
+          rm -f wtest-prefix/drive_c/agent-probe.log
+          ( export WINEPREFIX="$PWD/wtest-prefix"
+            exec timeout 30 ./wine-a11y-sock --sock "$PWD/probe-a.sock" \
+                 --wine "$WINEM" --agent 'C:\probe.exe' --log sup-a.log 0</dev/null ) \
+            > sup-a.out 2>&1 || echo "rc=$?"
+          echo "=== (a) supervisor, stdin=/dev/null (expect stdin_type=3) ==="
+          cat wtest-prefix/drive_c/agent-probe.log || echo "(no probe log)"
+          echo "--- supervisor log ---"; cat sup-a.log || true; cat sup-a.out || true
+
+      - name: Scenario b — real supervisor, stdin CLOSED
+        run: |
+          export WINEDEBUG=-all HOME=/home/runner
+          rm -f wtest-prefix/drive_c/agent-probe.log
+          ( export WINEPREFIX="$PWD/wtest-prefix"
+            exec timeout 30 ./wine-a11y-sock --sock "$PWD/probe-b.sock" \
+                 --wine "$WINEM" --agent 'C:\probe.exe' --log sup-b.log 0<&- ) \
+            > sup-b.out 2>&1 || echo "rc=$?"
+          echo "=== (b) supervisor, stdin CLOSED (the suspected production shape) ==="
+          cat wtest-prefix/drive_c/agent-probe.log || echo "(no probe log)"
+          echo "--- supervisor log ---"; cat sup-b.log || true; cat sup-b.out || true
+
+      - name: Verdict
+        run: |
+          echo "Compare the stdin_type values above:"
+          echo "  3 = FILE_TYPE_PIPE (correct stdio transport)"
+          echo "  2 = FILE_TYPE_CHAR (the user's failing log — /dev/null or console)"
+          echo "  0 = NULL handle (services.exe-style start)"
