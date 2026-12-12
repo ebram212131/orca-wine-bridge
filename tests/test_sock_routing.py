@@ -11,6 +11,8 @@ role). Checked contract:
   * the agents spawn immediately on start — never from a socket link,
   * both agents receive every request over their stdin pipes,
   * exactly one response per request id reaches the client,
+  * `listAgents` is answered by the supervisor itself from its child
+    table (bitness + pid per spawned agent) and never reaches the agents,
   * a held null-node answer is overtaken by the other agent's real node,
   * events from both agents stream through untouched,
   * all children dying (wineserver shut the prefix down) ends the
@@ -202,6 +204,29 @@ class SockRoutingTests(unittest.TestCase):
         grace = self.recv_lines(1, within=0.4)
         self.assertTrue(all(l.get("id") != 1 for l in grace),
                         f"duplicate ping response: {grace}")
+
+    def test_list_agents_answered_by_supervisor_itself(self):
+        """The supervisor spawned both children and owns their inventory:
+        listAgents is answered from the supervisor's own child table and
+        never reaches the agents' pipes (the fake agents do not answer it,
+        so anything beyond one response would be a leak)."""
+        self.send(id=5, cmd="listAgents")
+        lines = self.recv_lines(1, within=1.5)
+        responses = [l for l in lines if l.get("id") == 5]
+        self.assertEqual(len(responses), 1,
+                         f"expected one listAgents response, got {lines}")
+        resp = responses[0]
+        self.assertTrue(resp.get("ok"))
+        agents = resp.get("agents")
+        self.assertIsInstance(agents, list)
+        self.assertEqual(sorted(a.get("bitness") for a in agents), [32, 64],
+                         f"expected both spawned agents listed: {resp}")
+        for a in agents:
+            self.assertIsInstance(a.get("pid"), int)
+            self.assertGreater(a.get("pid"), 0)
+        # Nothing may leak through: no events, no duplicate answers.
+        self.assertEqual(self.recv_lines(1, within=0.4), [],
+                         f"listAgents leaked to the agents: {lines}")
 
     def test_real_node_overtakes_held_null(self):
         self.send(id=2, cmd="getFocus")

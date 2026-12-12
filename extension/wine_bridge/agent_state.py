@@ -9,11 +9,14 @@ an agent connects or disconnects, and the manager reads it on launch.
 Each entry carries the prefix, the friendly name from ``window_db``, the
 supervisor socket path (so the manager can send ``quit`` directly to kill a
 specific agent), the supervisor PID, the detected launcher, and whether the
-Orca side currently considers the client connected.
+Orca side currently considers the client connected. One entry is one
+supervisor (one prefix); its agents are the stdio-pipe children that
+supervisor spawned itself — no Windows service anywhere.
 
-The file is also the basis for the ``listAgents`` socket command: the
-extension can answer "which agents are running" from this snapshot without
-the manager having to probe every socket itself.
+The authoritative live inventory is the ``listAgents`` socket command,
+answered by the supervisor itself from its own child table (it spawned every
+agent, so bitness + pid are exact even when an agent is wedged); this
+snapshot is the extension-side view the manager renders.
 """
 
 from __future__ import annotations

@@ -164,10 +164,12 @@ class WineBridgeClient:
         def list_agents(self, timeout: float = 1.0) -> list[dict[str, Any]]:
                 """Ask the supervisor which agents (64-bit / 32-bit) are alive.
 
-                The supervisor fans the request to both agents; each that is
-                alive announces its bitness and pid. Used by the Agent Manager
-                and the ``listAgents`` status path so Orca can report exactly
-                which agents are running without relying on bookkeeping alone.
+                The supervisor answers from its own child table — it spawned
+                every agent itself, so the inventory is exact even when an
+                agent is wedged and cannot answer for itself. Used by the
+                Agent Manager tooling and the ``listAgents`` status path so
+                Orca can report exactly which agents are running without
+                relying on bookkeeping alone.
                 """
                 resp = self.request("listAgents", timeout=timeout)
                 if resp and resp.get("ok"):

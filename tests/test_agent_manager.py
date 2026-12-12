@@ -2,7 +2,12 @@
 
 Run anywhere (no Wine/desktop needed) — GTK is optional; the manager's
 kill logic is exercised headlessly via _kill_agent against a real AF_UNIX
-socket pair.
+socket pair. The kill path is exercised against BOTH death patterns the
+no-service supervisor produces after a quit: it forwards the agent's
+``{"id":1,"ok":true}`` response and then exits once its spawned children
+are gone (reply + immediate close), and it can vanish without replying
+when a wedged agent is torn down by SIGTERM (silent close). Neither may
+hang or crash the manager.
 
     python3 tests/test_agent_manager.py
 """
@@ -157,6 +162,54 @@ class KillAgentTests(unittest.TestCase):
 
     def test_kill_agent_missing_socket(self):
         self.assertFalse(agent_manager._kill_agent("/nonexistent/sock"))
+
+    def test_kill_agent_survives_response_then_death(self):
+        """Quit via the no-service supervisor: it forwards the agent's ok
+        response and exits once its children are gone — reply then close,
+        no hang, delivery still reported as True."""
+        sock_path = tempfile.mktemp(prefix="owb-kill-repl-")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        received = []
+
+        def accept_one():
+            srv.settimeout(2.0)
+            conn, _ = srv.accept()
+            data = conn.recv(128)
+            received.append(data)
+            # The supervisor answers for the quitting agent, then dies.
+            conn.sendall(b'{"id":1,"ok":true}\n')
+            conn.close()
+
+        t = threading.Thread(target=accept_one)
+        t.start()
+        self.assertTrue(agent_manager._kill_agent(sock_path))
+        t.join()
+        self.assertIn(b'"cmd":"quit"', received[0])
+        srv.close()
+        os.unlink(sock_path)
+
+    def test_kill_agent_survives_silent_death(self):
+        """A supervisor torn down without answering (wedged agent killed by
+        SIGTERM) must not hang or crash the manager either."""
+        sock_path = tempfile.mktemp(prefix="owb-kill-silent-")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def accept_one():
+            srv.settimeout(2.0)
+            conn, _ = srv.accept()
+            conn.recv(128)  # consume the quit, never answer
+            conn.close()
+
+        t = threading.Thread(target=accept_one)
+        t.start()
+        self.assertTrue(agent_manager._kill_agent(sock_path))
+        t.join()
+        srv.close()
+        os.unlink(sock_path)
 
 
 if __name__ == "__main__":

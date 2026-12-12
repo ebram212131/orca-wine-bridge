@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent Manager window for the Orca Wine Bridge (``Orca+Shift+W``).
+"""Agent Manager window for the Orca Wine Bridge (``Ctrl+Orca+Shift+W``).
 
 A standalone GTK dialog launched as a subprocess by the Orca extension so it
 can show its own window (the Orca extension API itself has no general GUI).
@@ -12,19 +12,30 @@ It reads the running-agents snapshot written by the extension
   Orca restarts).
 - **Close Selected** — enabled when one or more agents are checked; sends a
   ``quit`` command to each selected agent's supervisor socket, which the
-  supervisor fans to its agent(s); the agent(s) stop themselves and the
-  supervisor exits.
+  supervisor fans to the stdio-pipe agents it spawned itself; the agents
+  stop and the supervisor exits once no children are left.
 - **Close All** — sends ``quit`` to every running agent.
 - **Refresh** — re-reads the snapshot (the extension rewrites it as agents
   come and go).
 
+The agents listed here are the ordinary ``wine`` children the Linux
+supervisor spawns itself (``wine <agent>.exe --stdio`` — the v0.9 stdio-pipe
+transport) the moment its socket binds — before the game's UIA clients
+exist. There is NO Windows service anywhere: the supervisor's spawn is the
+one and only starter, which is why the bridge is up before the game, every
+time. The supervisor also answers ``listAgents`` from its own child table
+(bitness + pid), so tooling can verify the inventory without trusting
+bookkeeping.
+
 Killing is done directly from this process: for each agent we connect to its
 ``socket_path`` (the Linux AF_UNIX socket the supervisor listens on) and send
 ``{"id":1,"cmd":"quit"}`` newline-terminated JSON. The supervisor routes that
-to its agent(s); the agent exits, the supervisor reaps it and itself dies, and
-the Orca extension's client detects the closed socket and cleans up its
-bookkeeping. No new IPC channel is needed — the existing supervisor socket is
-the kill path.
+to the agents it spawned; the agents answer ``{"id":1,"ok":true}`` and exit,
+the supervisor reaps them and exits when no children are left, and the Orca
+extension's client detects the closed socket and cleans up its bookkeeping.
+No new IPC channel is needed — the existing supervisor socket is the kill
+path. Focusing a window of that prefix again simply starts a fresh
+supervisor + agents.
 """
 
 from __future__ import annotations
@@ -171,6 +182,13 @@ class AgentManager:
                     name = os.path.basename(prefix) or prefix
                 check = Gtk.CheckButton()
                 check.set_label(name)
+                # The list shows ONLY the friendly name (deliberate since
+                # v0.10.1); the full prefix and the supervisor pid go into
+                # the tooltip, so two agents with the same game name stay
+                # distinguishable without cluttering the list.
+                check.set_tooltip_text(
+                    f"{prefix}\nsupervisor pid {pid}" if pid else prefix
+                )
                 check.connect("toggled", lambda *_: self._update_sensitivity())
                 row = Gtk.ListBoxRow()
                 row.set_activatable(False)
@@ -203,16 +221,22 @@ class AgentManager:
         window_db.rename_prefix(sel[0]["prefix"], name)
         self.populate()
 
+    def _after_kill_refresh(self) -> None:
+        """Refresh twice after a kill: the supervisor exits only after its
+        LAST agent dies, so the 400 ms pass can still race a slow teardown;
+        the 1.5 s pass self-corrects the list without user action."""
+        GLib.timeout_add(400, self.populate)
+        GLib.timeout_add(1500, self.populate)
+
     def _on_close_selected(self, _btn) -> None:
         for r in self._selected_rows():
             _kill_agent(r["sock"])
-        # Give the supervisor a moment to tear down, then refresh.
-        GLib.timeout_add(400, self.populate)
+        self._after_kill_refresh()
 
     def _on_close_all(self, _btn) -> None:
         for r in self._rows:
             _kill_agent(r["sock"])
-        GLib.timeout_add(400, self.populate)
+        self._after_kill_refresh()
 
     # ---- run ----
     def run(self) -> int:

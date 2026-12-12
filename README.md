@@ -136,9 +136,14 @@ All commands appear in Orca Preferences → Keybindings under the **Wine Bridge*
 
 | Command | Default key | Action |
 | --- | --- | --- |
+| `open_agent_manager` | Insert+Ctrl+Shift+W | Opens the Agent Manager window: every running bridge agent with a check box — rename the selected one, or close selected / all agents. |
 | `toggle_wine_bridge` | Orca+Shift+W | Simply toggles the whole bridge on and off. Agents themselves are launched only when a Wine window is focused — never on keypress alone. |
 | `report_wine_bridge_status` | Orca+Shift+B | Announces bridge state, agent connections, agent version, active prefix, and whether the focused window is Wine. |
 | `refresh_wine_focus` | Orca+Shift+F | Re-reads the focused control from the agent and announces it again. |
+
+### The Agent Manager
+
+**Insert+Ctrl+Shift+W** opens the Agent Manager (`agent_manager.py`, a separate GTK window). It lists every running bridge agent — one per prefix, under the friendly name you gave it (hover a row for the prefix path and supervisor pid) — with **Rename**, **Close Selected**, **Close All** and **Refresh**. The agents it lists are the ordinary `wine` children the Linux supervisor spawns itself the moment its socket binds — before the game's UIA clients exist; there is no Windows service anywhere. **Close Selected / Close All** send a `quit` to the selected agents' supervisor sockets: the supervisor fans it to the agents it spawned, they answer `{"id":1,"ok":true}` and exit, and the supervisor exits once no children are left. Focusing a window of that prefix again simply starts a fresh supervisor + agents. For tooling, the supervisor also answers a `listAgents` command from its own child table (bitness + pid of every spawned agent), so the live inventory is exact even when an agent is wedged and cannot answer for itself.
 
 ## Settings
 

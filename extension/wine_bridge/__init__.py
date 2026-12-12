@@ -625,7 +625,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.13.1"
+    VERSION = "0.14.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -753,8 +753,10 @@ class WineBridge(Extension):
         running-agents snapshot (``agents.json``) the extension keeps current,
         lists every running agent with a check box, and lets the user rename
         the single selected one (persisted to ``window-db.json``) or close
-        selected / all agents (a ``quit`` sent to each supervisor socket, which
-        the supervisor fans to its agent(s); the agent stops itself).
+        selected / all agents (a ``quit`` sent to each supervisor socket,
+        which the supervisor fans to the stdio-pipe agents it spawned itself
+        — no service anywhere; the agents stop, and the supervisor exits
+        once no children are left).
         """
         # Refresh the snapshot right now so the manager sees the latest state.
         self._write_agent_state()

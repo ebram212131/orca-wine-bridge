@@ -40,8 +40,11 @@
  * responses come back by request id (the client is strictly sequential),
  * and events stream straight through. A response that carries only a
  * null node is held briefly so the answering agent's real node can
- * overtake it. Whichever agent fails to start (a prefix without WoW64,
- * or a 32-bit-only Wine) simply leaves the other one serving everything.
+ * overtake it. One exception: `listAgents` is answered BY THE SUPERVISOR
+ * from its own child table — it spawned every agent itself, so it is the
+ * authority on what is alive, and the request never reaches the agents'
+ * pipes. Whichever agent fails to start (a prefix without WoW64, or a
+ * 32-bit-only Wine) simply leaves the other one serving everything.
  */
 
 #include <errno.h>
@@ -153,6 +156,23 @@ static int has_null_node(const char *line) {
     return strncmp(p, "null", 4) == 0;
 }
 
+/* Whitespace-tolerant check for a `"cmd": "<name>"` value — the same
+ * compact-JSON caveat as has_null_node above. */
+static int is_cmd(const char *line, const char *name) {
+    const char *p = strstr(line, "\"cmd\"");
+    if (!p) return 0;
+    p += 5;
+    while (*p == ' ') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t n = strlen(name);
+    if (strncmp(p, name, n) != 0) return 0;
+    return p[n] == '"';
+}
+
 typedef struct {
     char buf[LINEBUF_SZ];
     size_t len;
@@ -203,9 +223,10 @@ static int linebuf_feed(LineBuf *lb, const char *data, size_t n,
 
 typedef struct {
     pid_t pid;
-    int in_fd;   /* we write requests here (the agent's stdin) */
-    int out_fd;  /* we read responses/events here (the agent's stdout) */
+    int in_fd;     /* we write requests here (the agent's stdin) */
+    int out_fd;    /* we read responses/events here (the agent's stdout) */
     int alive;
+    int bitness;   /* 64 or 32 — fixed at spawn, reported by listAgents */
     LineBuf out;
 } Child;
 
@@ -216,7 +237,7 @@ static char g_wine_bin[4096] = "wine";
 static char g_agent_exe[2048] = "";    /* Windows path, resolved by wine */
 static char g_agent32_exe[2048] = "";  /* Windows path, resolved by wine */
 
-static void spawn_child(const char *agent_exe) {
+static void spawn_child(const char *agent_exe, int bitness) {
     int to_wine[2], from_wine[2];
     if (pipe2(to_wine, O_CLOEXEC) < 0 || pipe2(from_wine, O_CLOEXEC) < 0) {
         log_errno("pipe2");
@@ -226,7 +247,7 @@ static void spawn_child(const char *agent_exe) {
     /* Log the spawn from the PARENT, BEFORE the fork: a post-fork child
      * write races with the parent's next lines and the caller's log reads
      * (and with execvp), so it could land late or never. */
-    log_line("spawn wine=%s agent=%s", g_wine_bin, agent_exe);
+    log_line("spawn wine=%s agent=%s (%d-bit)", g_wine_bin, agent_exe, bitness);
     pid_t child = fork();
     if (child < 0) {
         log_errno("fork");
@@ -269,12 +290,13 @@ static void spawn_child(const char *agent_exe) {
     close(to_wine[0]);
     close(from_wine[1]);
 
-    log_line("child pid=%d wine=%s agent=%s", (int)child, g_wine_bin, agent_exe);
+    log_line("child pid=%d wine=%s agent=%s (%d-bit)", (int)child, g_wine_bin, agent_exe, bitness);
     Child *c = &g_children[g_nchildren++];
     c->pid = child;
     c->in_fd = to_wine[1];
     c->out_fd = from_wine[0];
     c->alive = 1;
+    c->bitness = bitness;
     c->out.len = 0;
     set_nonblock(c->in_fd);
     set_nonblock(c->out_fd);
@@ -408,6 +430,35 @@ static void compact_conns(void) {
     g_nconns = out;
 }
 
+/* "listAgents" is answered HERE, not by the agents: the supervisor spawned
+ * every agent itself, so it — not the agents — owns the live inventory
+ * (bitness + pid). The request never reaches the agents' pipes, so the
+ * answer is exact even when an agent is wedged and cannot answer for
+ * itself. This is the live view behind the Agent Manager. */
+static void answer_list_agents(long id) {
+    char buf[512];
+    int alive = 0, first = 1;
+    for (int i = 0; i < g_nchildren; i++) {
+        if (g_children[i].alive) alive++;
+    }
+    size_t off = (size_t)snprintf(buf, sizeof(buf),
+                                  "{\"id\":%ld,\"ok\":true,\"agents\":[", id);
+    for (int i = 0; i < g_nchildren; i++) {
+        Child *c = &g_children[i];
+        if (!c->alive) continue;
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off,
+                                "%s{\"bitness\":%d,\"pid\":%lu}",
+                                first ? "" : ",", c->bitness,
+                                (unsigned long)c->pid);
+        first = 0;
+        if (off >= sizeof(buf) - 32) break; /* cannot happen at MAX_CHILDREN */
+    }
+    snprintf(buf + off, sizeof(buf) - off, "]}");
+    forward_to_client(buf);
+    g_answered = 1;
+    log_line("answered listAgents id=%ld from child table (%d alive)", id, alive);
+}
+
 /* Requests fan out to every live child's stdin (the stdio pipe agents). */
 static void fanout_to_children(const char *line) {
     size_t len = strlen(line);
@@ -430,6 +481,10 @@ static void on_client_line(const char *line, void *ctx) {
     if (id < 0) return; /* not a request; nothing to route */
     g_pending_id = id;
     g_answered = 0;
+    if (is_cmd(line, "listAgents")) {
+        answer_list_agents(id);
+        return;
+    }
     fanout_to_children(line);
 }
 
@@ -476,7 +531,8 @@ static void usage(const char *prog) {
             "  only peer). The agents are spawned by this supervisor as stdio\n"
             "  pipe children (`wine <agent> --stdio` — the v0.9 transport)\n"
             "  IMMEDIATELY after the socket is bound — no service, no flag,\n"
-            "  nothing to wait for. Exits are events only: all children dead\n"
+            "  nothing to wait for. listAgents is answered from the supervisor's\n"
+            "  own child table. Exits are events only: all children dead\n"
             "  (wineserver shut the prefix down) or a signal.\n", prog);
 }
 
@@ -578,8 +634,8 @@ int main(int argc, char **argv) {
      * the game, every single time. No service, no flag, nothing to wait
      * for; READY tells the extension's event-driven reader to connect. */
     log_line("spawning agents over stdio pipes (no service anywhere)");
-    if (g_agent_exe[0] != 0) spawn_child(g_agent_exe);
-    if (g_agent32_exe[0] != 0) spawn_child(g_agent32_exe);
+    if (g_agent_exe[0] != 0) spawn_child(g_agent_exe, 64);
+    if (g_agent32_exe[0] != 0) spawn_child(g_agent32_exe, 32);
     if (g_nchildren == 0 || !any_child_alive()) {
         log_line("no agent could be spawned; exiting");
         fprintf(stderr, "wine-a11y-sock: no agent could be spawned\n");
