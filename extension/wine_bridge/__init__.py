@@ -625,7 +625,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.15.0"
+    VERSION = "1.0.0"
     AUTHOR = "ashu-choudhury (original Linda add-on) ported to orca and improved by abc team"
     ORGANIZATION = "abc team"
     COPYRIGHT = "2026 ashu-choudhury improved and ported to orca by abc team"
