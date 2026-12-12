@@ -250,6 +250,7 @@ class EnsureClientLaunchFlowTests(unittest.TestCase):
         self.ext = _make_ext()
         self.runs: list[list[str]] = []
         self.popens: list[list[str]] = []
+        self.popen_kwargs: list[dict] = []
         self._orig_run = wine_bridge.subprocess.run
         self._orig_popen = wine_bridge.subprocess.Popen
         wine_bridge.subprocess.run = self._record_run
@@ -283,6 +284,7 @@ class EnsureClientLaunchFlowTests(unittest.TestCase):
 
     def _record_popen(self, cmd, *args, **kwargs):
         self.popens.append(list(cmd))
+        self.popen_kwargs.append(dict(kwargs))
         return _FakeProc()
 
     def _supervisor_popens(self):
@@ -321,6 +323,14 @@ class EnsureClientLaunchFlowTests(unittest.TestCase):
             self.assertEqual(self._runs_with("net"), [])
             self.assertEqual(self._runs_with("--shutdown"), [])
             self.assertEqual(self._runs_with("-k"), [])
+            # The supervisor's own stdin must be an explicit /dev/null: an
+            # inherited fd 0 could be closed in some sessions, and a closed
+            # fd 0 corrupts the spawn bookkeeping inside the supervisor (the
+            # spawned agent then execs without its stdin pipe).
+            sup_kw = [k for c, k in zip(self.popens, self.popen_kwargs)
+                      if "--sock" in c]
+            self.assertEqual(len(sup_kw), 1)
+            self.assertIs(sup_kw[0].get("stdin"), subprocess.DEVNULL)
         finally:
             wine_bridge.WineBridge._supervisor_reader = orig_reader
 
@@ -361,9 +371,26 @@ class SockE2ETests(unittest.TestCase):
     wine_cmd = None
 
     FAKE_AGENT_STDIO = """
-import json, sys
+import json, os, sys, stat as _stat
 
 role = "32" if "bridge32" in (sys.argv[1] if len(sys.argv) > 1 else "") else "64"
+
+# Report the fd kinds the agent actually got on 0/1/2 — the e2e rig's
+# stand-in for wine's fd->handle mapping (FAKE_AGENT_REPORT unset: silent).
+_rep = os.environ.get("FAKE_AGENT_REPORT")
+if _rep:
+    kinds = []
+    for _fd in (0, 1, 2):
+        try:
+            _m = os.fstat(_fd).st_mode
+            kinds.append("fifo" if _stat.S_ISFIFO(_m)
+                         else "char" if _stat.S_ISCHR(_m)
+                         else "other")
+        except OSError:
+            kinds.append("closed")
+    with open(_rep, "a") as fh:
+        fh.write("role=%s fds=%s\\n" % (role, ",".join(kinds)))
+
 inp = sys.stdin.buffer
 out = sys.stdout.buffer
 buf = b""
@@ -382,7 +409,13 @@ while True:
         if not line.strip():
             continue
         msg = json.loads(line)
-        if msg.get("cmd") == "ping":
+        if msg.get("cmd") == "hello":
+            # The supervisor's spawn handshake — verify it and report it,
+            # never reply (the real agent stays silent too).
+            if _rep:
+                with open(_rep, "a") as fh:
+                    fh.write("hello=%s role=%s\\n" % (msg.get("bitness"), role))
+        elif msg.get("cmd") == "ping":
             send({"id": msg["id"], "ok": True, "version": "fake-" + role})
         elif msg.get("cmd") == "die":
             sys.exit(0)
@@ -568,6 +601,69 @@ os.execv(sys.executable, [sys.executable, agent, sys.argv[1] if len(sys.argv) > 
             except OSError:
                 break
         self.assertIn(b'"ok"', resp)
+        cli.close()
+
+    def test_agent_gets_real_pipes_and_hello_even_with_supervisor_stdin_closed(self):
+        # The production "stdin type=2" release blocker: a session that
+        # starts the supervisor with fd 0 CLOSED must still hand every
+        # spawned agent a real stdin/stdout pipe, and the supervisor must
+        # say hello to each child so the agent can verify its starter by
+        # protocol (the v0.15 contract) instead of by a handle-type guess.
+        import socket as _socket
+
+        self.tmpdir = tempfile.mkdtemp(prefix="svc-e2e-")
+        agent_script = os.path.join(self.tmpdir, "fake_agent_stdio.py")
+        self.wine_cmd = os.path.join(self.tmpdir, "fake_wine.py")
+        self._write(agent_script, self.FAKE_AGENT_STDIO)
+        self._write(self.wine_cmd, self.FAKE_WINE, executable=True)
+        self.sock_path = os.path.join(self.tmpdir, "closed-stdin.sock")
+        self.log_path = os.path.join(self.tmpdir, "sup.log")
+        report = os.path.join(self.tmpdir, "agent-fds.txt")
+        cmd = [SOCK_BIN, "--sock", self.sock_path, "--log", self.log_path,
+               "--wine", self.wine_cmd,
+               "--agent", "C:\\windows\\system32\\wine-a11y-bridge.exe"]
+
+        def _close_stdin():
+            try:
+                os.close(0)
+            except OSError:
+                pass
+
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, FAKE_AGENT_SCRIPT=agent_script,
+                     FAKE_AGENT_REPORT=report),
+            preexec_fn=_close_stdin,
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline and not os.path.exists(self.sock_path):
+            time.sleep(0.05)
+        assert os.path.exists(self.sock_path), "supervisor did not create the socket"
+        self.assertIn(b"READY", self.proc.stdout.readline())
+        deadline = time.time() + 5
+        while time.time() < deadline and not os.path.exists(report):
+            time.sleep(0.05)
+        with open(report, "r", encoding="utf-8") as fh:
+            body = fh.read()
+        # The agent's fd 0/1 are real fifos even though the supervisor was
+        # started with stdin closed, and the hello reached the child.
+        self.assertIn("fds=fifo,fifo", body,
+                      f"agent stdin/stdout are not pipes: {body!r}")
+        self.assertIn("hello=64 role=64", body,
+                      f"supervisor hello never reached the child: {body!r}")
+        # And the transport still answers end to end.
+        cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(self.sock_path)
+        cli.sendall(b'{"id":9,"cmd":"ping"}\n')
+        end = time.time() + 3
+        resp = b""
+        while time.time() < end and b'"id":9' not in resp:
+            try:
+                resp += cli.recv(4096)
+            except OSError:
+                break
+        self.assertIn(b'"ok"', resp, f"child never answered: {resp!r}")
         cli.close()
 
 

@@ -830,7 +830,12 @@ static void handle_command(const char *json) {
     size_t cap = 0, len = 0;
     char hdr[128];
 
-    if (strcmp(cmd, "ping") == 0) {
+    if (strcmp(cmd, "hello") == 0) {
+        /* The supervisor's spawn handshake — read once in main, before this
+         * dispatcher ever runs; a repeat is noise. Stay silent so the
+         * supervisor never sees a spurious reply to it. */
+        return;
+    } else if (strcmp(cmd, "ping") == 0) {
         snprintf(hdr, sizeof(hdr), "{\"id\":%ld,\"ok\":true,\"version\":\"%s\",\"pid\":%lu}",
                  id, BRIDGE_VERSION, GetCurrentProcessId());
         append_str(&buf, &cap, &len, hdr);
@@ -1373,25 +1378,74 @@ static DWORD WINAPI idle_watch_thread_proc(LPVOID arg) {
     return 0;
 }
 
+/* Read and verify the supervisor's hello — the first line the supervisor
+ * writes over our stdin the moment it spawns us. ONLY the supervisor ever
+ * writes bridge protocol into this pipe, so a verifiable first line proves
+ * the starter is the supervisor's spawn itself: a services.exe leftover, a
+ * double-click or a hand run never gets past this. EOF (a closed or empty
+ * stdin) and garbage exit at once; a verifiable hello proceeds even when
+ * this wine build maps the spawn pipes to an exotic handle type — the one
+ * real-world failure the old GetFileType-only guard had (the reported
+ * "agent32/agent64: stdin type=2" exits): the protocol check only asks
+ * one question — is the supervisor talking? */
+static BOOL read_supervisor_hello(HANDLE h) {
+    char line[1024];
+    size_t pos = 0;
+    char buf[512];
+    for (;;) {
+        DWORD nread = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &nread, NULL) || nread == 0) {
+            return FALSE; /* EOF: a closed or empty stdin — never the supervisor */
+        }
+        for (DWORD i = 0; i < nread; i++) {
+            char ch = buf[i];
+            if (ch == '\n') {
+                line[pos] = '\0';
+                char cmd[64] = "";
+                int bitness = find_json_int(line, "bitness", 0);
+                if (!find_json_str(line, "cmd", cmd, sizeof(cmd)) ||
+                    strcmp(cmd, "hello") != 0 ||
+                    bitness != (_WIN64 ? 64 : 32)) {
+                    return FALSE; /* someone else's bytes — not our supervisor */
+                }
+                return TRUE;
+            } else if (ch != '\r') {
+                if (pos + 1 >= sizeof(line)) return FALSE; /* oversized: not protocol */
+                line[pos++] = ch;
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     setup_diag_path();
     /* Start-mode contract: ONLY the Linux supervisor's stdio spawn may run
-     * this agent. stdin must be a pipe — anything else that starts it (a
-     * leftover services.exe registration from an older version, an explorer
-     * double-click, a stray hand launch) exits at once, BEFORE it can race
-     * the real agent for the single-instance mutex or the prefix's UIA
-     * hooks. This is what makes the service-free design race-free: there
-     * is exactly one starter — the supervisor's spawn — and everything
-     * else cannot even begin to run. */
-    DWORD stdin_type = GetFileType(GetStdHandle(STD_INPUT_HANDLE));
-    if (stdin_type != FILE_TYPE_PIPE) {
-        diag_log("not spawned over stdio pipes (stdin type=%lu) — exiting",
-                 (unsigned long)stdin_type);
+     * this agent — verified BY PROTOCOL, not by a handle-type guess. A
+     * detached start (a leftover services.exe registration, an explorer
+     * double-click) has no stdin at all and exits at once; anything else
+     * that starts the agent must put the supervisor's hello on stdin, so
+     * hand launches (a terminal, </dev/null) exit on EOF or garbage — all
+     * BEFORE the single-instance mutex or the prefix's UIA hooks, so a
+     * stray can never race the real agent. The handshake also survives
+     * wine builds that map the spawn pipes to an exotic handle type, which
+     * the old GetFileType-only check killed — the reported
+     * "not spawned over stdio pipes (stdin type=2)" release blocker. */
+    HANDLE stdin_h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!stdin_h || GetFileType(stdin_h) == FILE_TYPE_UNKNOWN) {
+        diag_log("no stdin handle (detached start — services.exe or explorer) — exiting");
+        fprintf(stderr, "wine-a11y-bridge: no stdin (detached start) — exiting\n");
+        fflush(stderr);
+        return 0;
+    }
+    if (!read_supervisor_hello(stdin_h)) {
+        diag_log("stdin closed or silent before the supervisor handshake — "
+                 "not spawned by the supervisor — exiting");
         fprintf(stderr, "wine-a11y-bridge: not spawned over stdio pipes by the supervisor — exiting\n");
         fflush(stderr);
         return 0;
     }
+    diag_log("supervisor handshake ok — spawned by wine-a11y-sock over stdio pipes");
     diag_log("agent starting (spawned by the supervisor over stdio pipes)");
     /* agent_init can transiently fail (a same-bitness instance still holds
      * the single-instance mutex while it exits). Retrying instead of

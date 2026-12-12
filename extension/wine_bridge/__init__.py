@@ -625,7 +625,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "0.14.0"
+    VERSION = "0.15.0"
     AUTHOR = "ashu-choudhury (original Linda add-on)"
     ORGANIZATION = "linda-wine-bridge project"
     COPYRIGHT = "2026 ashu-choudhury"
@@ -1598,9 +1598,15 @@ class WineBridge(Extension):
             # stdout is the supervisor's one-line READY channel; stderr
             # goes to the bridge log alongside the supervisor trace and
             # the wine/agent stderr the supervisor itself dup2's there.
+            # stdin MUST be an explicit /dev/null: inheriting Orca's fd 0
+            # could hand the supervisor a closed (or arbitrary) stdin, and
+            # a closed fd 0 makes its first pipe2() land on fd 0 — the
+            # spawned agent then execs without its stdin pipe and exits
+            # with "not spawned over stdio pipes (stdin type=2)".
             log_fh = open(debug_log_path(), "ab")
             proc = subprocess.Popen(
                 sock_cmd, env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=log_fh,
             )
             log_fh.close()

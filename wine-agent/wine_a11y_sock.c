@@ -237,6 +237,21 @@ static char g_wine_bin[4096] = "wine";
 static char g_agent_exe[2048] = "";    /* Windows path, resolved by wine */
 static char g_agent32_exe[2048] = "";  /* Windows path, resolved by wine */
 
+/* The child's dup2 bookkeeping breaks if a pipe end sits on fd 0/1/2:
+ * dup2(fd, fd) is a NO-OP that keeps FD_CLOEXEC set (POSIX), so the agent
+ * would exec with that fd closed, and the matching close() would close the
+ * just-installed stdin/stdout. Move any low pipe fd above 2 first — the
+ * duplicate keeps O_CLOEXEC, so nothing leaks across execvp. */
+static void move_off_std(int *fd) {
+    if (*fd >= 0 && *fd <= 2) {
+        int nfd = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+        if (nfd >= 0) {
+            close(*fd);
+            *fd = nfd;
+        }
+    }
+}
+
 static void spawn_child(const char *agent_exe, int bitness) {
     int to_wine[2], from_wine[2];
     if (pipe2(to_wine, O_CLOEXEC) < 0 || pipe2(from_wine, O_CLOEXEC) < 0) {
@@ -244,6 +259,10 @@ static void spawn_child(const char *agent_exe, int bitness) {
         perror("wine-a11y-sock: pipe2");
         return;
     }
+    move_off_std(&to_wine[0]);
+    move_off_std(&to_wine[1]);
+    move_off_std(&from_wine[0]);
+    move_off_std(&from_wine[1]);
     /* Log the spawn from the PARENT, BEFORE the fork: a post-fork child
      * write races with the parent's next lines and the caller's log reads
      * (and with execvp), so it could land late or never. */
@@ -300,6 +319,17 @@ static void spawn_child(const char *agent_exe, int bitness) {
     c->out.len = 0;
     set_nonblock(c->in_fd);
     set_nonblock(c->out_fd);
+    /* The supervisor's first words over the child's stdin — the hello that
+     * lets the agent verify its starter BY PROTOCOL. Written here, before
+     * any client exists, so it is always the first line in the pipe and no
+     * forwarded request can overtake it. The agent exits unless this line
+     * arrives, which is what keeps every hand launch, services.exe
+     * leftover and double-click from ever running (and what lets the agent
+     * accept this spawn even when a wine build maps the spawn pipes to an
+     * exotic handle type — the "stdin type=2" release blocker). */
+    if (dprintf(c->in_fd, "{\"cmd\":\"hello\",\"bitness\":%d}\n", bitness) < 0) {
+        log_errno("hello write");
+    }
 }
 
 static void child_dead(Child *c) {
@@ -536,7 +566,30 @@ static void usage(const char *prog) {
             "  (wineserver shut the prefix down) or a signal.\n", prog);
 }
 
+/* fd 0/1/2 must be OPEN: a closed std fd (an Orca session, an e2e harness
+ * or a hand launch may start this supervisor with fd 0 closed) hands out
+ * low fds to pipe2()/socket()/open() and corrupts the child spawn
+ * bookkeeping — the agent would then exec with stdin closed or stolen,
+ * wine would reuse fd 0 for its own first open, and the agent's
+ * spawned-over-stdio-pipes check would see anything but a pipe
+ * (the user-visible "stdin type=2" failure). Fill the gap from /dev/null. */
+static void ensure_std_fds_open(void) {
+    for (int i = 0; i < 8; i++) {
+        if (fcntl(STDIN_FILENO, F_GETFD) >= 0 &&
+            fcntl(STDOUT_FILENO, F_GETFD) >= 0 &&
+            fcntl(STDERR_FILENO, F_GETFD) >= 0) {
+            return;
+        }
+        int fd = open("/dev/null", O_RDWR);
+        if (fd < 0 || fd > 2) {
+            if (fd >= 0) close(fd);
+            return;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    ensure_std_fds_open();
     const char *sock_path = NULL;
     const char *log_path = NULL;
 
