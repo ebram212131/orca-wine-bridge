@@ -30,10 +30,29 @@
 #include <oleauto.h>
 #include <rpc.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <wchar.h>
 #include <uiautomationcore.h>
 
 #include "bridge_ipc.h"
+
+/* Hook-local log: writes to C:\hook-patch.log (root of drive_c, always
+ * writable). Records every DllMain load, UIA patch attempt and result,
+ * so the user can see exactly why patching works or fails on each launch. */
+static void hook_log(const char *fmt, ...) {
+    FILE *f = fopen("C:\\hook-patch.log", "a");
+    if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "[%02d:%02d:%02d.%03d] pid=%lu ", st.wHour, st.wMinute,
+            st.wSecond, st.wMilliseconds, (unsigned long)GetCurrentProcessId());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 static HookRingBuffer *g_ring = NULL;
 static HANDLE g_map = NULL;
@@ -212,7 +231,9 @@ static BOOL WINAPI hook_uia_listening(void) {
 
 static void uia_patch_apply(void) {
     HMODULE uia = GetModuleHandleW(L"uiautomationcore.dll");
-    if (!uia) return;  /* not loaded yet; retried lazily from the hook proc */
+    if (!uia) {
+        return;  /* not loaded yet; retried lazily from the hook proc */
+    }
     notification_fn nf = (notification_fn)(void *)GetProcAddress(uia, "UiaRaiseNotificationEvent");
     automation_fn  af = (automation_fn)(void *)GetProcAddress(uia, "UiaRaiseAutomationEvent");
     listening_fn   lf = (listening_fn)(void *)GetProcAddress(uia, "UiaClientsAreListening");
@@ -221,9 +242,12 @@ static void uia_patch_apply(void) {
      * current address, so re-patching after a DLL reload at a different
      * base is safe. This ensures UIA is intercepted every time the service
      * starts, in every process the hook loads into. */
-    if (nf) redirect((void *)nf, (void *)hook_uia_notification);
-    if (af) redirect((void *)af, (void *)hook_uia_automation);
-    if (lf) redirect((void *)lf, (void *)hook_uia_listening);
+    int ok_n = 0, ok_a = 0, ok_l = 0;
+    if (nf) ok_n = redirect((void *)nf, (void *)hook_uia_notification);
+    if (af) ok_a = redirect((void *)af, (void *)hook_uia_automation);
+    if (lf) ok_l = redirect((void *)lf, (void *)hook_uia_listening);
+    hook_log("uia_patch: nf=%p(%d) af=%p(%d) lf=%p(%d)",
+             nf, ok_n, af, ok_a, lf, ok_l);
 }
 
 /* ---- Prism RPC mends (copied from wine_uia_proxy.c so the hook alone is enough) ---- */
@@ -291,6 +315,23 @@ static void prism_rpc_fixes_apply(void) {
     if (!inq || !vfree) return;
     if (redirect(inq, (void *)inq_if_ids)) InterlockedExchange(&g_rpc_fixed, 1);
     redirect(vfree, (void *)if_id_vector_free);
+}
+
+/* ---- DllMain: patch immediately on load, then retry from hook proc ---- */
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        hook_log("DllMain: DLL_PROCESS_ATTACH — patching UIA + RPC immediately");
+        uia_patch_apply();
+        prism_rpc_fixes_apply();
+        /* If uiautomationcore.dll isn't loaded yet, the hook proc will
+         * retry on every message. But try once here in case it IS loaded
+         * (the game may have imported it before the hook was installed). */
+        uia_patch_apply();
+    }
+    return TRUE;
 }
 
 /* ---- hook procs ---- */
