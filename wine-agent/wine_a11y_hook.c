@@ -105,7 +105,6 @@ typedef BOOL(WINAPI *listening_fn)(void);
 
 static CtrlRingBuffer *g_ctrl = NULL;
 static HANDLE g_ctrl_map = NULL;
-static volatile LONG g_uia_patched = 0;
 static volatile LONG g_rpc_fixed = 0;
 
 static HWND bridge_wnd(void) {
@@ -212,17 +211,19 @@ static BOOL WINAPI hook_uia_listening(void) {
 }
 
 static void uia_patch_apply(void) {
-    if (g_uia_patched) return;
     HMODULE uia = GetModuleHandleW(L"uiautomationcore.dll");
     if (!uia) return;  /* not loaded yet; retried lazily from the hook proc */
     notification_fn nf = (notification_fn)(void *)GetProcAddress(uia, "UiaRaiseNotificationEvent");
     automation_fn  af = (automation_fn)(void *)GetProcAddress(uia, "UiaRaiseAutomationEvent");
     listening_fn   lf = (listening_fn)(void *)GetProcAddress(uia, "UiaClientsAreListening");
-    int n = 0;
-    if (nf && redirect((void *)nf, (void *)hook_uia_notification)) n++;
-    if (af && redirect((void *)af, (void *)hook_uia_automation)) n++;
-    if (lf && redirect((void *)lf, (void *)hook_uia_listening)) n++;
-    if (n) InterlockedExchange(&g_uia_patched, 1);
+    /* Always patch — even if already patched. The redirect() is idempotent
+     * (writes the same jump bytes), and GetProcAddress always returns the
+     * current address, so re-patching after a DLL reload at a different
+     * base is safe. This ensures UIA is intercepted every time the service
+     * starts, in every process the hook loads into. */
+    if (nf) redirect((void *)nf, (void *)hook_uia_notification);
+    if (af) redirect((void *)af, (void *)hook_uia_automation);
+    if (lf) redirect((void *)lf, (void *)hook_uia_listening);
 }
 
 /* ---- Prism RPC mends (copied from wine_uia_proxy.c so the hook alone is enough) ---- */
@@ -297,7 +298,8 @@ static void prism_rpc_fixes_apply(void) {
 __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wParam, LPARAM lParam) {
     /* Lazy UIA + RPC patch: uiautomationcore.dll / rpcrt4.dll may map after
      * DllMain ran, so retry on every message until both patches stick. */
-    if (!g_uia_patched) uia_patch_apply();
+    /* Always patch UIA — idempotent, handles DLL load/reload. */
+    uia_patch_apply();
     if (!g_rpc_fixed) prism_rpc_fixes_apply();
     if (code == HC_ACTION && wParam == PM_REMOVE && lParam) {
         MSG *m = (MSG *)lParam;
