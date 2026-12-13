@@ -79,6 +79,9 @@ Wine/Proton controls announced through the bridge's MSAA/UIA events follow Orca'
 - **Never "focused".** The control that gains focus is announced as "name, role" ("OK, push button") — the way Orca reads native controls. The focus bit travels on every focused node and on the state change it raises, so the word is filtered everywhere, and the agent swallows state changes that only move the focus bit (those are the focus story told twice).
 - **No double role.** Programs that name their controls "Hello button" or "Sound check box" are read once — "Hello button" — not "Hello button, push button".
 - **No re-reading of the next button.** Tabbing used to read the old control again (its focus bit dropped) and the new one twice; identical announcements within a moment are collapsed, while genuinely different controls still each get their one announcement. The `refresh_wine_focus` command always announces.
+- **Dialog labels speak clean.** A `#32770` dialog whose MSAA description is built from its static labels ("Look in: File name: Files of type:") strips the accelerator ampersands first — Open and Save As no longer read "ampersand-in".
+- **One combo announcement.** Wine fires `OBJECT_FOCUS` for a combo's inner Edit and again for the wrapping `ComboBoxEx32` with the same accessible name ("*.txt" twice); the duplicate is dropped when the new focus window and the last announced one are ancestor/descendant of each other with the same MSAA name within 250 ms — the file-name edit of the Open/Save dialogs is announced once, like on Windows.
+- **No value-change echoes.** Wine re-fires `EVENT_OBJECT_VALUECHANGE` several times for one logical change (notepad's editor blasts an identical burst at startup); a value change whose payload is byte-identical to the previous one is swallowed, so a real change still reaches Orca exactly once.
 
 Text that Prism and the other controller clients compose themselves ("controllerSpeak") is the program's own wording and passes through untouched.
 
@@ -106,6 +109,8 @@ Wine (and Proton) prefixes run programs of two bitnesses at once: a 64-bit proce
 - `wine-a11y-bridge32.exe` (32-bit, WoW64) — owns every WoW64 process; loads `wine-a11y-hook32.dll`. On a 32-bit-only Wine it is the only agent and owns everything.
 
 Ownership is decided per window with `IsWow64Process` on the owning process: WinEvent-hook events, `getFocus`, and every window-addressed command are answered only by the agent that owns the window's bitness; the other stays silent so no garbled reading ever reaches Orca. Each agent keeps its own message-window class, shared-memory ring pair, and single-instance mutex (the in-process helpers — hook DLL, UIA proxy, SAPI engine — prefer their own bitness's pair and fall back to the other agent's when only it runs; the ring layouts are pointer-free and identical in both bitnesses, so this cross-over is safe).
+
+**Hash-checked deploy.** Every copy into the prefix (agents, hook DLLs, SAPI engine) is decided by the file's **SHA-256 content hash**, not its size or existence: if the copy already in the prefix hashes differently from the shipped file — an older build, a corrupted copy, even one with the exact same byte size — it is removed and replaced with the new version on the next deploy, and the SAPI DLL's replacement re-runs `regsvr32`. Identical hashes skip the copy entirely, so a healthy prefix is never rewritten.
 
 Both agents carry the BlindGameTalk stand-in behaviour (the hidden "NVDA" window and the screen-reader flag), so whichever survives keeps the probes satisfied. On the Linux side, `wine-a11y-sock` fans every request out to both agents and relays the first response per request id — a held `null`-node answer gives the owning agent's real node a short grace window to overtake it — while events from both stream through to Orca. Starting Orca never starts Wine: like the Linda add-on, the agents come up only once a prefix is provably up — the moment one of its windows gets focus — so bringing `~/.wine` up is always the user's own doing, and the agent joins the prefix as soon as it exists.
 
@@ -206,6 +211,8 @@ python3 tests/test_bridge_e2e.py          # requires wine + xvfb-run
 python3 tests/test_expanded_controls.py   # requires wine + xvfb-run
 python3 tests/test_regedit_rig.py         # requires wine + xvfb-run
 python3 tests/test_builtin_apps_rig.py    # requires wine + xvfb-run
+python3 tests/test_menu_rig.py            # requires wine + xvfb-run
+python3 tests/test_notepad_file_rig.py    # requires wine + xvfb-run; Open/Save/Save As end to end
 ```
 
 `tests/stubs/` contains minimal `orca`/`gi` stubs implementing just the documented Orca 51 extension API surface, so the extension logic can be exercised without a desktop session. The remaining rig tests in the upstream repository (`test_notepad_rig.py`, `test_controller_rig.py`, `test_complex_ui_rig.py`, `test_multiapp_rig.py`) launch a full Linda installation and were not ported.

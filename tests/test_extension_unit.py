@@ -527,6 +527,53 @@ class DeployLayoutTests(unittest.TestCase):
         with open(agent32, "rb") as fh:
             self.assertEqual(fh.read(), b"payload-_AGENT32_EXE")
 
+    def test_same_size_different_content_is_replaced(self):
+        """The user's 2.1 requirement: a deployed file whose hash no longer
+        matches the shipped one is replaced with the new version — even when
+        both files have the exact same byte size (the old size-only check
+        silently kept the stale copy in that case)."""
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+        dst = os.path.join(sys32, "wine-a11y-bridge.exe")
+        self.assertEqual(open(dst, "rb").read(), b"payload-_AGENT_EXE")
+
+        # Rebuild the source with DIFFERENT content of the SAME size.
+        src = self.dummy["_AGENT_EXE"]
+        with open(src, "wb") as fh:
+            fh.write(b"payl04d-_AGENT_EXE")  # same length, different bytes
+        self.assertEqual(os.path.getsize(src), os.path.getsize(dst))
+        self.assertNotEqual(self.wb._file_sha256(src), self.wb._file_sha256(dst))
+
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(open(dst, "rb").read(), b"payl04d-_AGENT_EXE")
+
+    def test_matching_hash_skips_the_copy(self):
+        """An identical copy in the prefix is left untouched: no unlink, no
+        rewrite — the inode survives when the hashes match."""
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        dst = os.path.join(prefix, "drive_c", "windows", "system32", "wine-a11y-bridge.exe")
+        inode = os.stat(dst).st_ino
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(os.stat(dst).st_ino, inode, "identical file was rewritten")
+
+    def test_changed_sapi_content_triggers_registration_again(self):
+        """Replacing a stale SAPI DLL (hash mismatch) must re-run regsvr32,
+        exactly like a first install would."""
+        prefix = self._make_prefix()
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self._popen_calls.clear()
+
+        with open(self.dummy["_SAPI64_DLL"], "wb") as fh:
+            fh.write(b"payload-_SAPI64-DLL-2.1.0")
+        self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")
+        self.assertEqual(len(self._popen_calls), 1)
+        self.assertIn("regsvr32", self._popen_calls[0])
+        sys32 = os.path.join(prefix, "drive_c", "windows", "system32")
+        self.assertEqual(open(os.path.join(sys32, "wine-sapi-tts.dll"), "rb").read(),
+                         b"payload-_SAPI64-DLL-2.1.0")
+
     def test_no_registration_without_changes(self):
         prefix = self._make_prefix()
         self.wb._deploy_controller_dlls(prefix, wine_bin="/bin/false")

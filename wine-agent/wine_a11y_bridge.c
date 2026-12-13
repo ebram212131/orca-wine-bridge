@@ -64,9 +64,13 @@ HWND g_msg_wnd = NULL;
 static HWND g_last_focus_hwnd = NULL;
 static HWND g_last_fg_hwnd = NULL;
 static ReportedNode g_last_reported;
+static char *g_last_valuechange_json = NULL; /* last valueChange payload, for dedupe */
+static DWORD g_last_focus_tick = 0;          /* GetTickCount of the last emitted focus */
 static UINT g_nav_vk = 0;    /* last navigation key the hook saw, for caret reads */
 static UINT g_nav_polls = 0; /* polls spent waiting for the app to move the caret */
 static HWND g_fake_nvda_wnd = NULL;
+
+static void diag_log(const char *fmt, ...); /* defined at the bottom (diag section) */
 
 /* --- Bitness ownership ----------------------------------------------------
  *
@@ -171,7 +175,25 @@ void append_wbuf(wchar_t *dst, size_t dstChars, const wchar_t *src) {
         slen = dstChars - cur - 1;
     }
     wmemcpy(dst + cur, src, slen);
-    dst[cur + slen] = L'\0';
+}
+
+/* Strip the MSAA accelerator ampersand in place, exactly like the menu
+ * payload does: "&&" is a literal ampersand, a single "&" marks the
+ * accelerator key and never reaches speech — the Open dialog's labels read
+ * "Look in: File name: Files of type:", not "Look &in: File &name:". */
+static void strip_accel(wchar_t *text, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; text[i] && j + 1 < cap; i++) {
+        if (text[i] == L'&') {
+            if (text[i + 1] == L'&') {
+                text[j++] = L'&';
+                i++;
+            }
+            continue;
+        }
+        text[j++] = text[i];
+    }
+    text[j] = L'\0';
 }
 
 static void send_line(const char *line) {
@@ -312,6 +334,7 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
                         wchar_t stxt[256] = L"";
                         GetWindowTextW(ch, stxt, 256);
                         if (stxt[0] && stxt[0] != 0xFFFF) {
+                            strip_accel(stxt, 256);
                             if (dlgDesc[0]) append_wbuf(dlgDesc, 512, L" ");
                             append_wbuf(dlgDesc, 512, stxt);
                         }
@@ -812,10 +835,79 @@ static void CALLBACK win_event_proc(
     snprintf(hdr, sizeof(hdr), "{\"type\":\"event\",\"event\":\"%s\",\"node\":", ename);
     append_str(&buf, &cap, &len, hdr);
     ReportedNode *rep = (event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_SELECTION) ? &g_last_reported : NULL;
+
+    /* Snapshot the PREVIOUS focus before serialize_node_full overwrites
+     * g_last_reported with THIS event's node — the combo-container dedupe
+     * below must compare the incoming event against what was announced
+     * just before it, not against itself. */
+    ReportedNode prev_node;
+    BOOL have_prev = FALSE;
+    if (event == EVENT_OBJECT_FOCUS && g_last_focus_tick) {
+        memcpy(&prev_node, &g_last_reported, sizeof(prev_node));
+        have_prev = TRUE;
+    }
+
     serialize_node_full(
         hwnd, idObject == OBJID_WINDOW ? OBJID_CLIENT : idObject,
         resolved_child, htree, ev_ia, &buf, &cap, &len, rep);
     append_str(&buf, &cap, &len, "}");
+
+    /* Wine fires EVENT_OBJECT_VALUECHANGE many times in a row for ONE
+     * logical change (notepad's editor blasts a burst at startup, several
+     * apps re-emit on repaint). Identical consecutive payloads carry no new
+     * information — swallowing them stops Orca repeating one announcement;
+     * a real change (every keystroke, any edit) still has a different
+     * value and goes through. */
+    if (event == EVENT_OBJECT_VALUECHANGE) {
+        if (g_last_valuechange_json && strcmp(buf, g_last_valuechange_json) == 0) {
+            free(buf);
+            if (ev_ia) IAccessible_Release(ev_ia);
+            VariantClear(&ev_child);
+            return;
+        }
+        free(g_last_valuechange_json);
+        g_last_valuechange_json = _strdup(buf);
+    }
+
+    /* A combo container re-announces the value its edit control just
+     * announced: Wine fires OBJECT_FOCUS for the Edit ("*.txt", role 42)
+     * and immediately again for the wrapping ComboBoxEx32 with the SAME
+     * name (in either order). The second is the same story told twice for
+     * Orca — drop it when the new focus window and the one just announced
+     * are ancestor/descendant of each other (the ComboBoxEx32 wraps an
+     * inner ComboBox that wraps the Edit, so a single parent hop is not
+     * enough) and carry the same MSAA name, within a short window. */
+    if (event == EVENT_OBJECT_FOCUS && have_prev &&
+        GetTickCount() - g_last_focus_tick <= 250 && prev_node.hwnd &&
+        prev_node.hwnd != hwnd && IsWindow(hwnd) && IsWindow(prev_node.hwnd)) {
+        HWND p = prev_node.hwnd;
+        BOOL related = (GetAncestor(hwnd, GA_PARENT) == p);
+        for (int hop = 0; !related && p && hop < 4; hop++) {
+            p = GetAncestor(p, GA_PARENT);
+            if (p == hwnd) related = TRUE;
+        }
+        if (related && ev_ia) {
+            /* Compare MSAA names, not window captions: the ComboBoxEx32
+             * caption is empty — its accessible name ("*.txt") is what
+             * matches the Edit's announcement. */
+            BSTR acc_name = NULL;
+            if (SUCCEEDED(IAccessible_get_accName(ev_ia, ev_child, &acc_name)) && acc_name) {
+                if (wcscmp(acc_name, prev_node.name) == 0) {
+                    SysFreeString(acc_name);
+                    /* keep the announced node as the stateChange dedupe
+                     * reference, not the swallowed container */
+                    memcpy(&g_last_reported, &prev_node, sizeof(g_last_reported));
+                    free(buf);
+                    IAccessible_Release(ev_ia);
+                    VariantClear(&ev_child);
+                    return;
+                }
+                SysFreeString(acc_name);
+            }
+        }
+    }
+
+    if (event == EVENT_OBJECT_FOCUS) g_last_focus_tick = GetTickCount();
     send_line(buf);
     free(buf);
     if (ev_ia) IAccessible_Release(ev_ia);

@@ -44,11 +44,12 @@ Closing agents is safe: the next time a window of that prefix gets focus, fresh 
 
 - Standard Windows controls: buttons, checkboxes, radio buttons, edit fields, combo boxes, list views, tree views, tab controls, sliders, progress bars, status bars, links, and dialogs — with name, value, role, and state (checked, unavailable, read-only, expanded).
 - **Full menus**: menu bar and context menus announce every item with its name, keyboard shortcut (`Ctrl+O`), position inside the menu ("2 of 6"), and state — checked items, disabled items, and submenus included.
+- **File dialogs** (`Open`, `Save`, `Save As` in Notepad, WordPad, ...): the dialog announces by title with clean labels ("File name:", no stray ampersands), the file-name edit is announced once, and Tab walks the Open/Save/Cancel buttons. A silent `Ctrl+S` saves without a dialog; `Save As...` walks you through the dialog as usual.
 
 ## Troubleshooting
 
 - Nothing announced for a game? Make sure the **game window** (not the launcher) has focus and that `xprop` is installed. Press **Orca+Shift+B** for a status report.
-- Updated the extension but nothing changed? Orca requires re-approval after any file change: `orca --approve-extension wine_bridge`, then restart Orca.
+- Updated the extension but nothing changed? Orca requires re-approval after any file change: `orca --approve-extension wine_bridge`, then restart Orca. The copies inside the Wine prefix refresh themselves: on the next focus the supervisor compares **SHA-256 hashes** and replaces any prefix file whose content differs from the shipped one (an older build or a corrupted copy — even one with the same size), so a bridge update reaches the prefix without any manual step.
 - Full logs live in `~/.local/state/orca/wine-bridge.log` — press **Orca+Shift+B** to hear the path.
 
 ## Building from Source

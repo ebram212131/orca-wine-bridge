@@ -26,6 +26,7 @@ calls back onto Orca's main thread with ``GLib.idle_add``.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
@@ -94,6 +95,23 @@ _HOOK64_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook.dll")
 _HOOK32_DLL = os.path.join(os.path.dirname(__file__), "wine-a11y-hook32.dll")
 _UIA64_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy64.dll")
 _UIA32_DLL = os.path.join(os.path.dirname(__file__), "wine-uia-proxy32.dll")
+
+
+def _file_sha256(path: str) -> str:
+    """SHA-256 hex digest of a file's content, or "" when it is unreadable.
+
+    Hashing decides whether a deployed file is stale: two files can share
+    the exact byte size yet carry different builds (a rebuilt agent, a
+    corrupted copy), and a size check would silently keep the old one.
+    """
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
 
 
 def _force_copy(src: str, dst: str) -> None:
@@ -166,7 +184,11 @@ def _deploy_controller_dlls(
         if not os.path.isdir(dst_dir):
             continue
         try:
-            if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
+            # Content-hash comparison: the prefix copy is replaced whenever
+            # its SHA-256 differs from the shipped file (missing, older
+            # build, corrupted copy — even one with the same byte size);
+            # identical hashes skip the copy entirely.
+            if not os.path.exists(dst) or _file_sha256(dst) != _file_sha256(src):
                 _force_copy(src, dst)
                 if "wine-sapi-tts" in dst:
                     sapi_updated = True
@@ -625,7 +647,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "2.0.0"
+    VERSION = "2.1.0"
     AUTHOR = "ashu-choudhury (original Linda add-on) ported to orca and improved by abc team"
     ORGANIZATION = "abc team"
     COPYRIGHT = "2026 ashu-choudhury improved and ported to orca by abc team"
