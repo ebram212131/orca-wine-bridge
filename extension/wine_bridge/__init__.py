@@ -625,7 +625,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "1.0.0"
+    VERSION = "2.0.0"
     AUTHOR = "ashu-choudhury (original Linda add-on) ported to orca and improved by abc team"
     ORGANIZATION = "abc team"
     COPYRIGHT = "2026 ashu-choudhury improved and ported to orca by abc team"
@@ -838,7 +838,25 @@ class WineBridge(Extension):
                 if env_ok and _has_wine_env(proc_env):
                     parts.append("prefix source environ")
                 elif env_ok:
-                    parts.append("environ readable but no Wine vars (fallback scan used)")
+                    # The process runs Wine without launcher variables in its
+                    # environ — programs started from a plain shell (wine
+                    # notepad, .NET/Windows executables through the loader
+                    # with no WINEPREFIX set). The bridge still resolves the
+                    # prefix through the same fallback chain the focus path
+                    # uses, so report the resolved prefix instead of a bare
+                    # "no Wine vars" note.
+                    from .wine_env import inspect_wine_process as _inspect
+                    resolved = ""
+                    try:
+                        info = _inspect(pid)
+                        resolved = info.wine_prefix if info else ""
+                    except Exception:
+                        resolved = ""
+                    default_prefix = os.path.expanduser("~/.wine")
+                    if resolved and os.path.expanduser(resolved) != default_prefix:
+                        parts.append(f"prefix {resolved} recovered from proc files")
+                    else:
+                        parts.append("no launcher env — default prefix ~/.wine in use")
                 else:
                     parts.append(
                         "environ unreadable (ptrace_scope) — prefix recovered from "

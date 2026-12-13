@@ -60,6 +60,15 @@
 #define EVT_TYPED_CHAR    3
 #define EVT_NAV_HINT      4
 
+/* Menu event flag bits carried in HookRingSlot.mflags (menu kinds only).
+ * The semantics follow the wine-access menu protocol
+ * (https://git.stormux.org/storm/wine-access, LGPL-2.1-or-later): a selection
+ * carries submenu/checked/disabled, a close carries CLOSED. */
+#define EVT_MENU_FLAG_CLOSED   0x00000001
+#define EVT_MENU_FLAG_SUBMENU  0x00000002
+#define EVT_MENU_FLAG_CHECKED  0x00000004
+#define EVT_MENU_FLAG_DISABLED 0x00000008
+
 /* Control ring kinds (NVDA Controller RPC, UIA proxy, SAPI engine). */
 #define CTRL_SPEAK_TEXT    1
 #define CTRL_CANCEL_SPEECH 2
@@ -71,8 +80,13 @@ typedef struct {
     DWORD pid;
     ULONGLONG hwnd_val;
     UINT item;
-    UINT flags;
-    wchar_t text[256];
+    UINT flags;           /* raw WM_MENUSELECT HIWORD(wParam) for menu kinds */
+    UINT mflags;          /* EVT_MENU_FLAG_* for menu kinds, 0 otherwise */
+    UINT position;        /* 1-based position in the menu, 0 = unknown */
+    UINT count;           /* non-separator item count in the menu, 0 = unknown */
+    wchar_t text[256];    /* item name (ampersands stripped) or typed char */
+    wchar_t shortcut[64]; /* keyboard shortcut after the tab, if any */
+    wchar_t title[128];   /* root owner window title for context */
 } HookRingSlot;
 
 typedef struct {

@@ -2,10 +2,13 @@
  * wine_a11y_hook.c — Lock-free in-process WH_CALLWNDPROC + WH_GETMESSAGE
  * hook DLL.
  *
- * Captures WM_CHAR and WM_MENUSELECT inside target Wine processes and writes
- * events into a shared-memory ring buffer, notifying the matching
- * wine-a11y-bridge agent via asynchronous PostMessageW (never blocks or
- * deadlocks). The 64-bit build serves 64-bit processes, the 32-bit build
+ * Captures WM_CHAR, WM_MENUSELECT and WM_EXITMENULOOP inside target Wine
+ * processes and writes events into a shared-memory ring buffer, notifying the
+ * matching wine-a11y-bridge agent via asynchronous PostMessageW (never blocks
+ * or deadlocks). Menu selections carry the full wine-access payload: name,
+ * keyboard shortcut, submenu/checked/disabled flags, one-based position and
+ * non-separator count inside the menu, and the owner window title.
+ * The 64-bit build serves 64-bit processes, the 32-bit build
  * serves WoW64 ones — a global hook of one bitness can never load into a
  * process of the other, which is exactly why both agents run side by side.
  * When the agent of this DLL's own bitness is not running, events fall back
@@ -381,33 +384,101 @@ __declspec(dllexport) LRESULT CALLBACK wine_getmsg_hook_proc(int code, WPARAM wP
     return CallNextHookEx(NULL, code, wParam, lParam);
 }
 
+/* ---- full menu reading, ported from wine-access menu_hook.c
+ * (https://git.stormux.org/storm/wine-access, LGPL-2.1-or-later) ----
+ *
+ * WM_MENUSELECT identifies commands by ID and popups by position. The old
+ * reader only sent the item name; the wine-access reader also sends the
+ * shortcut, the submenu/checked/disabled flags, the one-based position and
+ * non-separator count inside the current menu, and the owner window title —
+ * everything a screen reader needs to present menubars and their submenus
+ * like native ones. Separators are skipped, disabled items included. */
+
+/* WM_MENUSELECT identifies commands by ID and popups by position. Count only
+ * non-separator items, including disabled entries, as native readers do. */
+static void menu_position_of(HMENU menu, UINT selected, BOOL popup,
+                             UINT *position, UINT *count) {
+    *position = 0;
+    *count = 0;
+    int itemCount = GetMenuItemCount(menu);
+    /* Bound work inside the application's menu callback. */
+    if (itemCount <= 0 || itemCount > 4096) return;
+    UINT pos = 0, total = 0;
+    for (int index = 0; index < itemCount; ++index) {
+        MENUITEMINFOW info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_ID;
+        if (!GetMenuItemInfoW(menu, (UINT)index, TRUE, &info)) return;
+        if (info.fType & MFT_SEPARATOR) continue;
+        ++total;
+        if ((popup && (UINT)index == selected) ||
+            (!popup && info.wID == selected && !pos))
+            pos = total;
+    }
+    *position = pos;
+    *count = total;
+}
+
+/* Runs inside the application's process: Wine does not expose another
+ * process's HMENU contents to the agent, so the hook reads the item here. */
+static void handle_menu_message(const CWPSTRUCT *cwp) {
+    BOOL closed = cwp->message == WM_EXITMENULOOP ||
+                  (!cwp->lParam && HIWORD(cwp->wParam) == 0xFFFF);
+    UINT flags = HIWORD(cwp->wParam);
+    HMENU menu = (HMENU)cwp->lParam;
+    HWND owner = GetAncestor(cwp->hwnd, GA_ROOT);
+
+    /* Only the foreground application's menus are announced: a background
+     * window's WM_MENUSELECT must never steal the speech. Menu-close events
+     * always pass so a stale selection never sticks. */
+    if (!closed) {
+        HWND fg = GetForegroundWindow();
+        if (!fg || owner != GetAncestor(fg, GA_ROOT)) return;
+    }
+
+    HookRingSlot slot;
+    memset(&slot, 0, sizeof(slot));
+    slot.kind = closed ? EVT_MENU_CLOSE : EVT_MENU_SELECT;
+    slot.pid = GetCurrentProcessId();
+    slot.hwnd_val = (ULONGLONG)(ULONG_PTR)owner;
+    slot.item = LOWORD(cwp->wParam);
+    slot.flags = flags;
+    slot.mflags = closed ? EVT_MENU_FLAG_CLOSED : 0;
+
+    if (!closed) {
+        wchar_t raw[512] = L"";
+        MENUITEMINFOW info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_STRING | MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU;
+        info.dwTypeData = raw;
+        info.cch = 512;
+        BOOL byPos = (flags & MF_POPUP) ? TRUE : FALSE;
+        if (!GetMenuItemInfoW(menu, slot.item, byPos, &info)) return;
+        if (info.fType & MFT_SEPARATOR) return;
+        /* The keyboard shortcut follows the tab ("New\tCtrl+N"): the name is
+         * everything before it, the shortcut everything after — the reader
+         * announces the shortcut separately, like native menus. */
+        wchar_t *tab = wcschr(raw, L'\t');
+        if (tab) *tab = L'\0';
+        clean_menu_text(raw, slot.text, 256);
+        if (!slot.text[0]) return;
+        if (tab) clean_menu_text(tab + 1, slot.shortcut, 64);
+        if (info.hSubMenu) slot.mflags |= EVT_MENU_FLAG_SUBMENU;
+        if (info.fState & MFS_CHECKED) slot.mflags |= EVT_MENU_FLAG_CHECKED;
+        if (info.fState & MFS_DISABLED) slot.mflags |= EVT_MENU_FLAG_DISABLED;
+        menu_position_of(menu, slot.item, byPos, &slot.position, &slot.count);
+        GetWindowTextW(owner, slot.title, 128);
+    }
+    push_ring_event(&slot);
+}
+
 __declspec(dllexport) LRESULT CALLBACK wine_menu_hook_proc(int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && lParam) {
         CWPSTRUCT *cwp = (CWPSTRUCT *)lParam;
-        if (cwp->message == WM_MENUSELECT) {
-            HookRingSlot slot;
-            memset(&slot, 0, sizeof(slot));
-            slot.pid = GetCurrentProcessId();
-            slot.hwnd_val = (ULONGLONG)(ULONG_PTR)cwp->hwnd;
-            slot.item = LOWORD(cwp->wParam);
-            slot.flags = HIWORD(cwp->wParam);
-            HMENU hMenu = (HMENU)cwp->lParam;
-
-            if (slot.flags == 0xFFFF && hMenu == NULL) {
-                slot.kind = EVT_MENU_CLOSE;
-                push_ring_event(&slot);
-            } else if (hMenu) {
-                wchar_t raw[256] = L"";
-                UINT byPos = (slot.flags & MF_POPUP) ? MF_BYPOSITION : MF_BYCOMMAND;
-                if (GetMenuStringW(hMenu, slot.item, raw, 256, byPos) > 0) {
-                    slot.kind = EVT_MENU_SELECT;
-                    clean_menu_text(raw, slot.text, 256);
-                    if (slot.text[0] != L'\0') {
-                        push_ring_event(&slot);
-                    }
-                }
-            }
-        }
+        if (cwp->message == WM_MENUSELECT || cwp->message == WM_EXITMENULOOP)
+            handle_menu_message(cwp);
     }
     return CallNextHookEx(NULL, code, wParam, lParam);
 }

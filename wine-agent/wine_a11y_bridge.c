@@ -464,9 +464,24 @@ static void resolve_effective_focus(HWND *outHwnd, LONG *outChild, ULONG_PTR *ou
     }
 }
 
-/* --- Menu & navigation hook receiver (from wine-a11y-hook.dll) --- */
+/* --- Menu & navigation hook receiver (from wine-a11y-hook.dll) ---
+ *
+ * The hook sends the full wine-access menu payload (name, shortcut,
+ * submenu/checked/disabled flags, position/count, owner title), so the
+ * synthetic menu node carries everything Orca needs to announce menu items
+ * like native ones: "Open, submenu, 2 of 6, Ctrl+O". */
 
-static void emit_menu_item_focus(DWORD pid, UINT item, const wchar_t *name) {
+static void emit_menu_item_focus(DWORD pid, UINT item, const HookRingSlot *slot) {
+    const wchar_t *name = slot ? slot->text : NULL;
+    if (!name || !name[0]) return;
+    const UINT role = (slot->mflags & EVT_MENU_FLAG_SUBMENU)
+                          ? ROLE_SYSTEM_MENUPOPUP : ROLE_SYSTEM_MENUITEM;
+    const UINT uiaType = (slot->mflags & EVT_MENU_FLAG_SUBMENU) ? 50011 : 50010;
+    DWORD states = STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_FOCUSED;
+    if (slot->mflags & EVT_MENU_FLAG_SUBMENU) states |= STATE_SYSTEM_HASPOPUP;
+    if (slot->mflags & EVT_MENU_FLAG_CHECKED) states |= STATE_SYSTEM_CHECKED;
+    if (slot->mflags & EVT_MENU_FLAG_DISABLED) states |= STATE_SYSTEM_UNAVAILABLE;
+
     char *buf = NULL;
     size_t cap = 0, len = 0;
     char hdr[256];
@@ -477,9 +492,27 @@ static void emit_menu_item_focus(DWORD pid, UINT item, const wchar_t *name) {
              0x32768 + (item & 0xFFFF), pid, item + 1);
     append_str(&buf, &cap, &len, hdr);
     append_json_wstr(&buf, &cap, &len, name);
-    append_str(&buf, &cap, &len,
-               ",\"value\":null,\"description\":null,\"role\":12,\"states\":1048580,\"uiaControlType\":50010,"
-               "\"pos\":[0,0,0],\"caret\":[0,0],\"rect\":[0,0,0,0],\"childCount\":0,\"accChildCount\":0}}");
+    char mid[256];
+    snprintf(mid, sizeof(mid),
+             ",\"value\":null,\"role\":%u,\"states\":%lu,\"uiaControlType\":%u,"
+             "\"pos\":[%u,%u,0],\"caret\":[0,0],\"rect\":[0,0,0,0],"
+             "\"childCount\":%u,\"accChildCount\":0",
+             role, (unsigned long)states, uiaType,
+             slot->position, slot->count,
+             (slot->mflags & EVT_MENU_FLAG_SUBMENU) ? 1 : 0);
+    append_str(&buf, &cap, &len, mid);
+    if (slot->shortcut[0]) {
+        append_str(&buf, &cap, &len, ",\"shortcut\":");
+        append_json_wstr(&buf, &cap, &len, slot->shortcut);
+    }
+    /* The owner window title as context: a menu announced on its own does
+     * not say which application it belongs to (same payload wine-access
+     * sends). Orca reads it in detailed verbosity. */
+    if (slot->title[0]) {
+        append_str(&buf, &cap, &len, ",\"description\":");
+        append_json_wstr(&buf, &cap, &len, slot->title);
+    }
+    append_str(&buf, &cap, &len, "}}");
     send_line(buf);
     free(buf);
 }
@@ -600,6 +633,13 @@ static LRESULT CALLBACK bridge_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             send_line(buf);
             free(buf);
         } else if (slot.kind == EVT_MENU_CLOSE) {
+            /* The hook reports the menu close twice — the WM_MENUSELECT
+             * 0xFFFF sentinel and WM_EXITMENULOOP both fire. One restore
+             * within 150ms is the same close; swallow the duplicate. */
+            static DWORD s_last_menu_close = 0;
+            const DWORD now_tick = GetTickCount();
+            if (now_tick - s_last_menu_close < 150) return 0;
+            s_last_menu_close = now_tick;
             /* Hook events may arrive through the other agent when this one
              * was down at hook-install time; only serialize the focus when
              * the window is actually ours to read. */
@@ -619,7 +659,7 @@ static LRESULT CALLBACK bridge_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 free(buf);
             }
         } else if (slot.kind == EVT_MENU_SELECT && slot.text[0]) {
-            emit_menu_item_focus(slot.pid, slot.item, slot.text);
+            emit_menu_item_focus(slot.pid, slot.item, &slot);
         } else if (slot.kind == EVT_NAV_HINT) {
             g_nav_vk = slot.item;
             g_nav_polls = 0;

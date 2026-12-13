@@ -154,6 +154,8 @@ _MSAA_STATE_MAP: list[tuple[int, str]] = [
     (0x00000040, "read only"),
     (0x00000200, "expanded"),
     (0x00000400, "collapsed"),
+    (0x00000800, "busy"),
+    (0x20000000, "password"),
 ]
 _STATE_FOCUSABLE = 0x00100000
 

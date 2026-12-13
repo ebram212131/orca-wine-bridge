@@ -40,6 +40,11 @@ Press **Insert+Ctrl+Shift+W** to open the Agent Manager. It lists every running 
 
 Closing agents is safe: the next time a window of that prefix gets focus, fresh agents start automatically.
 
+## What gets read
+
+- Standard Windows controls: buttons, checkboxes, radio buttons, edit fields, combo boxes, list views, tree views, tab controls, sliders, progress bars, status bars, links, and dialogs — with name, value, role, and state (checked, unavailable, read-only, expanded).
+- **Full menus**: menu bar and context menus announce every item with its name, keyboard shortcut (`Ctrl+O`), position inside the menu ("2 of 6"), and state — checked items, disabled items, and submenus included.
+
 ## Troubleshooting
 
 - Nothing announced for a game? Make sure the **game window** (not the launcher) has focus and that `xprop` is installed. Press **Orca+Shift+B** for a status report.
