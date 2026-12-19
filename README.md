@@ -27,7 +27,7 @@ All commands appear in Orca Preferences → **Key Bindings** under the **Wine Br
 | --- | --- | --- |
 | `toggle_wine_bridge` | Orca+Shift+W | Turns the whole bridge on or off. |
 | `report_wine_bridge_status` | Orca+Shift+B | Announces bridge state, running agents, version, and the active prefix. |
-| `refresh_wine_focus` | Orca+Shift+F | Re-announces the currently focused control. |
+| `refresh_wine_focus` | Orca+Shift+F | Reads the currently focused control in full detail (description, shortcut, position, states), no matter what the verbosity setting says. |
 | `open_agent_manager` | Insert+Ctrl+Shift+W | Opens the Agent Manager window (below). |
 
 ## Agent Manager
@@ -43,6 +43,10 @@ Closing agents is safe: the next time a window of that prefix gets focus, fresh 
 ## What gets read
 
 - Standard Windows controls: buttons, checkboxes, radio buttons, edit fields, combo boxes, list views, tree views, tab controls, sliders, progress bars, status bars, links, and dialogs — with name, value, role, and state (checked, unavailable, read-only, expanded).
+- **Descriptions and keyboard shortcuts with every control** — "Save, push button, Saves the file, Ctrl+S" — plus the position inside its group ("2 of 5") and tree levels, exactly the way NVDA/Linda reads them. UIA controls contribute their accelerator key, help text, full description, set position and level even when MSAA already had a name.
+- **NVDA-style states**: an unchecked box says "not checked" and a lost selection says "not selected" instead of silence; protected (password), "has popup", "linked", "visited", "default button", "hot tracked" and "multi selectable" are announced too.
+- **Dialog context, NVDA focus-chain style**: the first control you land on in a dialog is announced as "Open, dialog, File name:, edit field" — you always know which dialog you are in. An empty edit field still says its label, so you never land in a silent, unnamed edit box.
+- **Web pages**: embedded MSHTML (`Internet Explorer_Server`) and Chromium (`Chrome_RenderWidgetHostHWND`) content is announced as a document — Orca reads it as the web page it is.
 - **Full menus**: menu bar and context menus announce every item with its name, keyboard shortcut (`Ctrl+O`), position inside the menu ("2 of 6"), and state — checked items, disabled items, and submenus included.
 - **File dialogs** (`Open`, `Save`, `Save As` in Notepad, WordPad, ...): the dialog announces by title with clean labels ("File name:", no stray ampersands), the file-name edit is announced once, and Tab walks the Open/Save/Cancel buttons. A silent `Ctrl+S` saves without a dialog; `Save As...` walks you through the dialog as usual.
 

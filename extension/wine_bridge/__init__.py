@@ -61,7 +61,7 @@ from orca.extension import Extension, ExtensionPreference
 
 from .bridge_version import BRIDGE_VERSION
 from .client import WineBridgeClient
-from .presentation import format_node
+from .presentation import format_node, resolve_role
 from .wine_env import WineProcessInfo, inspect_wine_process, is_wine_process, sock_for_prefix
 from .wine_env import _debug_log, debug_log_path, repair_agent_launch_env
 from . import window_db, agent_state
@@ -647,7 +647,7 @@ class WineBridge(Extension):
         "Bridges Win32/MSAA/UIAutomation accessibility from Wine and Proton "
         "applications to Orca speech and braille."
     )
-    VERSION = "2.1.0"
+    VERSION = "2.2.0"
     AUTHOR = "ashu-choudhury (original Linda add-on) ported to orca and improved by abc team"
     ORGANIZATION = "abc team"
     COPYRIGHT = "2026 ashu-choudhury improved and ported to orca by abc team"
@@ -667,6 +667,7 @@ class WineBridge(Extension):
         self._last_caret: dict[str, int] = {}  # node key -> caret offset, for arrow char reads
         self._last_spoken_text: str = ""
         self._last_spoken_at: float = 0.0
+        self._last_container_key: str | None = None  # last announced dialog, NVDA focus chain
         self._stop_event = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._spy_proc: subprocess.Popen | None = None
@@ -901,7 +902,9 @@ class WineBridge(Extension):
             return True
         node = client.get_focus()
         if node:
-            self._present_node("focus", node, force=True)
+            # Orca+Shift+F is the "read the current control properly" command:
+            # force a full detailed read regardless of the verbosity setting.
+            self._present_node("focus", node, force=True, verbosity="detailed")
         else:
             self.controller.present_message_internal("Wine bridge could not read the focused control.")
         return True
@@ -1731,10 +1734,34 @@ class WineBridge(Extension):
         if isinstance(node, dict):
             GLib.idle_add(self._present_event_text, str(event), dict(node))
 
-    def _present_node(self, event: str, node: dict[str, Any], force: bool = False) -> None:
+    def _present_node(self, event: str, node: dict[str, Any], force: bool = False,
+                      verbosity: str | None = None) -> None:
         """Present a node; safe to call from any thread."""
         if isinstance(node, dict):
-            GLib.idle_add(self._present_event_text, str(event), dict(node), force)
+            GLib.idle_add(self._present_event_text, str(event), dict(node), force, verbosity)
+
+    def _container_prefix(self, node: dict[str, Any]) -> str | None:
+        """NVDA-style focus chain: announce the dialog the control lives in.
+
+        The agent tags every node with the title of the nearest #32770
+        ancestor; the extension speaks "Open, dialog" once, when the control's
+        dialog changes, and then the control itself. Focusing the dialog
+        object itself announces nothing extra.
+        """
+        dlg = node.get("dialog")
+        if not isinstance(dlg, str) or not dlg:
+            self._last_container_key = None
+            return None
+        try:
+            role = resolve_role(node)
+        except Exception:  # pylint: disable=broad-exception-caught
+            role = ""
+        if role == "dialog" and str(node.get("name") or "") == dlg:
+            return None  # focusing the dialog itself, not a control inside it
+        if dlg == self._last_container_key:
+            return None
+        self._last_container_key = dlg
+        return f"{dlg}, dialog"
 
     @staticmethod
     def _node_caret_key(node: dict[str, Any]) -> str:
@@ -1742,8 +1769,11 @@ class WineBridge(Extension):
             node.get("hwnd"), node.get("idChild") or 0, str(node.get("itemHandle") or "0x0")
         )
 
-    def _present_event_text(self, event: str, node: dict[str, Any], force: bool = False) -> bool:
+    def _present_event_text(self, event: str, node: dict[str, Any], force: bool = False,
+                            verbosity: str | None = None) -> bool:
         try:
+            if event == "foreground":
+                self._last_container_key = None
             if event in ("valueChange", "stateChange", "nameChange", "caret") and self._last_focus_node:
                 same = (
                     node.get("hwnd") == self._last_focus_node.get("hwnd")
@@ -1787,7 +1817,11 @@ class WineBridge(Extension):
                 else:
                     self._last_caret.pop(key, None)
 
-            text = format_node(node, event=event, verbosity=self._verbosity(), prev_caret=prev_caret)
+            text = format_node(node, event=event, verbosity=verbosity or self._verbosity(), prev_caret=prev_caret)
+            if event == "focus":
+                prefix = self._container_prefix(node)
+                if prefix:
+                    text = f"{prefix}, {text}" if text else prefix
             if not text:
                 return False
             # A focused control tends to arrive twice (focus event, then the
