@@ -38,6 +38,9 @@
 #ifndef STATE_SYSTEM_UNAVAILABLE
 #define STATE_SYSTEM_UNAVAILABLE  0x00000001
 #endif
+#ifndef STATE_SYSTEM_PROTECTED
+#define STATE_SYSTEM_PROTECTED    0x20000000
+#endif
 #ifndef STATE_SYSTEM_HASPOPUP
 #define STATE_SYSTEM_HASPOPUP     0x40000000
 #endif
@@ -228,7 +231,7 @@ BOOL set_win32_control_value(HWND hwnd, const wchar_t *cls, const wchar_t *val);
 
 /* UIA & MSAA protocol support (bridge_uia_msaa.c) */
 void enrich_uia_control(HWND hwnd, LONG idChild, ControlProps *props,
-                        BSTR *uiaName, BSTR *uiaVal);
+                        BSTR *uiaName, BSTR *uiaVal, BSTR *uiaDesc);
 BOOL enum_uia_children(HWND hwnd, char **buf, size_t *cap, size_t *len, int *first);
 BOOL do_uia_action(HWND hwnd, LONG idChild);
 BOOL set_uia_value(HWND hwnd, LONG idChild, const wchar_t *val);

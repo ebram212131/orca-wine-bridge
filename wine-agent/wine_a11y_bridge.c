@@ -299,12 +299,15 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
     /* Direct Win32 / CommCtrl enrichment */
     inspect_win32_control(hwnd, cls, pid, idChild, itemHandle, &props);
 
-    /* UIA enrichment for modern / custom controls or missing metadata */
+    /* UIA enrichment for every control — the official Linda walker reads the
+     * UIA properties unconditionally, so the toggle/selection/expand state,
+     * the accelerator key, the set position, the description and the password
+     * flag of modern controls arrive even when MSAA already had a name. */
     BSTR uiaName = NULL;
     BSTR uiaVal = NULL;
-    if (g_uia && (!props.haveName && ((!accName && !wtext[0]) ||
-        props.role == 0 || props.role == ROLE_SYSTEM_CLIENT || idChild > 0))) {
-        enrich_uia_control(hwnd, idChild, &props, &uiaName, &uiaVal);
+    BSTR uiaDesc = NULL;
+    if (g_uia) {
+        enrich_uia_control(hwnd, idChild, &props, &uiaName, &uiaVal, &uiaDesc);
     }
 
     wchar_t *editText = NULL;
@@ -344,7 +347,8 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
             ch = GetWindow(ch, GW_HWNDNEXT);
         }
     }
-    const wchar_t *bestDesc = accDesc ? accDesc : (dlgDesc[0] ? dlgDesc : NULL);
+    const wchar_t *bestDesc = accDesc ? accDesc
+                            : (uiaDesc ? uiaDesc : (dlgDesc[0] ? dlgDesc : NULL));
 
     int directChildren = 0;
     if (idChild == CHILDID_SELF && itemHandle == 0) {
@@ -402,6 +406,34 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
         append_str(buf, cap, len, tmp);
     }
 
+    /* The nearest titled #32770 dialog ancestor — the extension announces
+     * the dialog the control lives in once, NVDA focus-chain style. */
+    {
+        HWND up = hwnd;
+        HWND found = NULL;
+        for (int i = 0; i < 8 && up; i++) {
+            up = GetAncestor(up, GA_PARENT);
+            if (!up) break;
+            wchar_t ucls[64] = L"";
+            GetClassNameW(up, ucls, 64);
+            if (_wcsicmp(ucls, L"#32770") == 0) {
+                found = up;
+                break;
+            }
+        }
+        if (found) {
+            wchar_t dtitle[256] = L"";
+            GetWindowTextW(found, dtitle, 256);
+            if (dtitle[0] && dtitle[0] != 0xFFFF) {
+                strip_accel(dtitle, 256);
+                if (dtitle[0]) {
+                    append_str(buf, cap, len, ",\"dialog\":");
+                    append_json_wstr(buf, cap, len, dtitle);
+                }
+            }
+        }
+    }
+
     snprintf(tmp, sizeof(tmp),
              ",\"role\":%ld,\"states\":%ld,\"uiaControlType\":%d,"
              "\"pos\":[%d,%d,%d],"
@@ -420,6 +452,7 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
     if (accDesc) SysFreeString(accDesc);
     if (uiaName) SysFreeString(uiaName);
     if (uiaVal) SysFreeString(uiaVal);
+    if (uiaDesc) SysFreeString(uiaDesc);
 }
 
 void serialize_node(HWND hwnd, LONG idObject, LONG idChild,

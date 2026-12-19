@@ -81,7 +81,7 @@ static IUIAutomationElement *resolve_uia_element(HWND hwnd, LONG idChild) {
 }
 
 void enrich_uia_control(HWND hwnd, LONG idChild, ControlProps *props,
-                        BSTR *uiaName, BSTR *uiaVal) {
+                        BSTR *uiaName, BSTR *uiaVal, BSTR *uiaDesc) {
     if (!g_uia) return;
     IUIAutomationElement *elem = resolve_uia_element(hwnd, idChild);
     if (!elem) return;
@@ -192,6 +192,67 @@ void enrich_uia_control(HWND hwnd, LONG idChild, ControlProps *props,
     VariantClear(&vCol);
     VariantClear(&vRSpan);
     VariantClear(&vCSpan);
+
+    /* FullDescription / HelpText as the description fallback — the official
+     * Linda walker reads both, and NVDA prefers FullDescription. */
+    if (uiaDesc && !*uiaDesc) {
+        VARIANT vFull;
+        VariantInit(&vFull);
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_FullDescriptionPropertyId, &vFull)) &&
+            vFull.vt == VT_BSTR && vFull.bstrVal && vFull.bstrVal[0]) {
+            *uiaDesc = SysAllocString(vFull.bstrVal);
+        }
+        VariantClear(&vFull);
+    }
+    if (uiaDesc && !*uiaDesc) {
+        VARIANT vHelp;
+        VariantInit(&vHelp);
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_HelpTextPropertyId, &vHelp)) &&
+            vHelp.vt == VT_BSTR && vHelp.bstrVal && vHelp.bstrVal[0]) {
+            *uiaDesc = SysAllocString(vHelp.bstrVal);
+        }
+        VariantClear(&vHelp);
+    }
+
+    /* PositionInSet / SizeOfSet / Level — fill only the gaps the Win32 and
+     * MSAA inspection did not cover (Linda fills these unconditionally; the
+     * CommCtrl walkers here already know exact list/tree/tab positions). */
+    if (props->posIdx <= 0 || props->posTotal <= 0) {
+        VARIANT vPos, vSize;
+        VariantInit(&vPos);
+        VariantInit(&vSize);
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_PositionInSetPropertyId, &vPos)) &&
+            vPos.vt == VT_I4 && vPos.lVal > 0) {
+            props->posIdx = vPos.lVal;
+        }
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_SizeOfSetPropertyId, &vSize)) &&
+            vSize.vt == VT_I4 && vSize.lVal > 0) {
+            props->posTotal = vSize.lVal;
+        }
+        VariantClear(&vPos);
+        VariantClear(&vSize);
+    }
+    if (props->posLevel <= 0) {
+        VARIANT vLvl;
+        VariantInit(&vLvl);
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_LevelPropertyId, &vLvl)) &&
+            vLvl.vt == VT_I4 && vLvl.lVal > 0) {
+            props->posLevel = vLvl.lVal;
+        }
+        VariantClear(&vLvl);
+    }
+
+    /* Password flag from UIA when MSAA missed it (modern edit boxes report
+     * IsPassword but expose no ES_PASSWORD style to cross-process reads). */
+    {
+        VARIANT vPw;
+        VariantInit(&vPw);
+        if (SUCCEEDED(IUIAutomationElement_GetCurrentPropertyValue(elem, UIA_IsPasswordPropertyId, &vPw)) &&
+            vPw.vt == VT_BOOL && vPw.boolVal) {
+            props->states |= STATE_SYSTEM_PROTECTED;
+        }
+        VariantClear(&vPw);
+    }
 
     IUIAutomationElement_Release(elem);
 }
