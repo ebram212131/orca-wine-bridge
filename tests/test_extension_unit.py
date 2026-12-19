@@ -135,7 +135,7 @@ class PresentationTests(unittest.TestCase):
         )
         self.assertEqual(
             format_node({"name": "Sound check box", "role": 0x2C}, event="focus"),
-            "Sound check box",
+            "Sound check box, not checked",
         )
 
     def test_role_still_announced_when_name_differs(self):
@@ -182,6 +182,57 @@ class PresentationTests(unittest.TestCase):
     def test_crossed_newline_stays_silent(self):
         node = {"value": "ab\ncd", "caret": [3]}
         self.assertEqual(format_node(node, event="caret", prev_caret=2), "")
+
+    def test_unchecked_checkbox_says_not_checked(self):
+        text = format_node({"name": "Enable sound", "role": 0x2C, "states": 0}, event="focus")
+        self.assertEqual(text, "Enable sound, check box, not checked")
+
+    def test_half_checked_checkbox_is_not_negative(self):
+        text = format_node({"name": "Mixed", "role": 0x2C, "states": 0x20}, event="focus")
+        self.assertEqual(text, "Mixed, check box, half checked")
+
+    def test_unselected_radio_says_not_selected(self):
+        self.assertEqual(
+            format_node({"name": "Layout", "role": 0x2D, "states": 0}, event="focus"),
+            "Layout, radio button, not selected",
+        )
+        self.assertEqual(
+            format_node({"name": "Layout", "role": 0x2D, "states": 0x2}, event="focus"),
+            "Layout, radio button, selected",
+        )
+
+    def test_selectable_list_item_without_selection(self):
+        text = format_node({"name": "a.txt", "role": 0x22, "states": 0x00200000}, event="focus")
+        self.assertEqual(text, "a.txt, list item, not selected")
+
+    def test_brief_reads_description_and_shortcut(self):
+        node = {"name": "Save", "role": 0x2B, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
+        self.assertEqual(
+            format_node(node, event="focus"),
+            "Save, push button, Saves the file, Ctrl+S",
+        )
+
+    def test_linda_role_labels(self):
+        self.assertEqual(resolve_role({"role": 0x39}), "menu button")
+        self.assertEqual(resolve_role({"role": 0x38}), "drop down button")
+        self.assertEqual(resolve_role({"role": 0x01}), "title bar")
+        self.assertEqual(resolve_role({"role": 0x3F}), "IP address")
+        self.assertEqual(resolve_role({"role": 0x40}), "outline button")
+
+    def test_web_document_classes(self):
+        self.assertEqual(resolve_role({"role": 0x0A, "className": "Internet Explorer_Server"}), "document")
+        self.assertEqual(resolve_role({"role": 0x0A, "className": "Chrome_RenderWidgetHostHWND"}), "document")
+
+    def test_uia_header_roles(self):
+        self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50034}), "header")
+        self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50035}), "column header")
+
+    def test_linda_state_labels(self):
+        self.assertEqual(resolve_states({"states": 0x00400000}), ["linked"])
+        self.assertEqual(resolve_states({"states": 0x00800000}), ["visited"])
+        self.assertEqual(resolve_states({"states": 0x20000000}), ["protected"])
+        self.assertEqual(resolve_states({"states": 0x40000000}), ["has popup"])
+        self.assertEqual(resolve_states({"states": 0x00000100}), ["default button"])
 
 
 class ExtensionTests(unittest.TestCase):
@@ -273,6 +324,34 @@ class ExtensionTests(unittest.TestCase):
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
         self.ext._present_node("focus", dict(node), force=True)
         self.assertEqual(_speak_log(self.ext), ["OK, push button", "OK, push button"])
+
+    def test_dialog_context_announced_once_per_dialog(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2A, "className": "Edit", "states": 0, "dialog": "Open"}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        self.ext._on_wine_event(
+            "/prefix", {"event": "focus", "node": dict(node, name="Cancel", role=0x2B, className="Button")}
+        )
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node, hwnd="0x9", dialog="Font")})
+        spoken = _speak_log(self.ext)
+        self.assertEqual(spoken[0], "Open, dialog, File name:, edit field")
+        self.assertEqual(spoken[1], "Cancel, push button")
+        self.assertEqual(spoken[2], "Font, dialog, File name:, edit field")
+
+    def test_foreground_resets_dialog_context(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2A, "className": "Edit", "states": 0, "dialog": "Open"}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        self.ext._on_wine_event("/prefix", {"event": "foreground", "node": {"name": "Notepad", "role": 0x09}})
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        spoken = _speak_log(self.ext)
+        self.assertEqual(spoken[-1], "Open, dialog, File name:, edit field")
+
+    def test_focus_on_dialog_object_adds_no_prefix(self):
+        self.ext._active_prefix = "/prefix"
+        node = {"name": "Open", "role": 0x12, "className": "#32770", "states": 0, "dialog": "Open"}
+        self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
+        self.assertEqual(_speak_log(self.ext), ["Open, dialog"])
 
     def test_controller_speak_is_passed_through_verbatim(self):
         self.ext._active_prefix = "/prefix"

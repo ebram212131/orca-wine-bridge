@@ -18,8 +18,11 @@ from typing import Any
 
 # MSAA role IDs -> readable labels (from Win32 oleacc.h)
 _MSAA_ROLE_MAP: dict[int, str] = {
+    0x01: "title bar",
     0x02: "menu bar",
     0x03: "scroll bar",
+    0x04: "grip",
+    0x07: "caret",
     0x08: "alert",
     0x09: "window",
     0x0B: "menu",
@@ -28,6 +31,7 @@ _MSAA_ROLE_MAP: dict[int, str] = {
     0x0E: "application",
     0x0F: "document",
     0x10: "panel",
+    0x11: "chart",
     0x12: "dialog",
     0x14: "grouping",
     0x15: "separator",
@@ -36,15 +40,19 @@ _MSAA_ROLE_MAP: dict[int, str] = {
     0x18: "table",
     0x19: "column header",
     0x1A: "row header",
+    0x1B: "tear off menu",
     0x1C: "table row",
     0x1D: "table cell",
     0x1E: "link",
+    0x1F: "help balloon",
+    0x20: "character",
     0x21: "list",
     0x22: "list item",
     0x23: "tree",
     0x24: "tree item",
     0x25: "page tab",
     0x26: "page",
+    0x27: "indicator",
     0x28: "image",
     0x29: "text",
     0x2A: "edit field",
@@ -54,13 +62,21 @@ _MSAA_ROLE_MAP: dict[int, str] = {
     0x2E: "combo box",
     0x2F: "combo box",
     0x30: "progress bar",
+    0x31: "dial",
+    0x32: "hot key field",
     0x33: "slider",
     0x34: "spin button",
+    0x35: "diagram",
     0x36: "animation",
-    0x38: "push button",
-    0x39: "menu item",
+    0x37: "equation",
+    0x38: "drop down button",
+    0x39: "menu button",
+    0x3A: "drop down grid button",
     0x3C: "page tab list",
+    0x3D: "clock",
     0x3E: "split button",
+    0x3F: "IP address",
+    0x40: "outline button",
 }
 
 # Win32 className fallback (used when Wine's oleacc returns generic ROLE_SYSTEM_CLIENT = 0x0A)
@@ -97,6 +113,11 @@ _CLASS_ROLE_MAP: dict[str, str] = {
     "tooltips_class32": "tooltip",
     "#32770": "dialog",
     "#32768": "menu",
+    # Web content hosts (MSHTML / Chromium render host) — Orca reads a web
+    # page's document as "document", so the class fallback must say it too.
+    "internet explorer_server": "document",
+    "chrome_renderwidgethosthwnd": "document",
+    "mozilladocviewclass": "document",
 }
 
 # UIA ControlTypeId fallback
@@ -135,8 +156,8 @@ _UIA_ROLE_MAP: dict[int, str] = {
     50031: "split button",
     50032: "window",
     50033: "panel",
-    50034: "column header",
-    50035: "row header",
+    50034: "header",
+    50035: "column header",
     50036: "table",
     50037: "title bar",
     50038: "separator",
@@ -152,10 +173,16 @@ _MSAA_STATE_MAP: list[tuple[int, str]] = [
     (0x00000010, "checked"),
     (0x00000020, "half checked"),
     (0x00000040, "read only"),
+    (0x00000080, "hot tracked"),
+    (0x00000100, "default button"),
     (0x00000200, "expanded"),
     (0x00000400, "collapsed"),
     (0x00000800, "busy"),
-    (0x20000000, "password"),
+    (0x00400000, "linked"),
+    (0x00800000, "visited"),
+    (0x01000000, "multi selectable"),
+    (0x20000000, "protected"),
+    (0x40000000, "has popup"),
 ]
 _STATE_FOCUSABLE = 0x00100000
 
@@ -368,11 +395,33 @@ def format_node(node: dict[str, Any], event: str = "focus", verbosity: str = "br
     # filtered from every event, not only focus.
     states = [s for s in states if s != "focused"]
 
+    # NVDA/Linda-style negative states: an unchecked check box is announced
+    # as "not checked", and a selectable item that lost the selection says
+    # "not selected" — silence would read as "still selected" to many users.
+    try:
+        bits = int(node.get("states") or 0)
+    except (TypeError, ValueError):
+        bits = 0
+    if role == "check box" and not (bits & 0x00000010) and not (bits & 0x00000020):
+        states.append("not checked")
+    elif role == "radio button" and not (bits & 0x00000002):
+        states.append("not selected")
+    elif (
+        role in ("list item", "tree item", "table cell", "table row", "page tab")
+        and (bits & 0x00200000)
+        and not (bits & 0x00000002)
+    ):
+        states.append("not selected")
+
     parts: list[str] = []
     if _is_editable(node, role):
         line = current_line_text(node)
         if line:
             parts.append(line)
+        elif name:
+            # An empty field still says its label ("File name:, edit field") —
+            # the user must never land in an unnamed, silent edit box.
+            parts.append(name)
         caret = node.get("caret")
         if isinstance(caret, list) and len(caret) >= 2 and detailed:
             try:
@@ -393,12 +442,13 @@ def format_node(node: dict[str, Any], event: str = "focus", verbosity: str = "br
 
     parts.extend(_position_parts(node))
     parts.extend(_table_parts(node))
-    if detailed:
-        description = node.get("description")
-        if description:
-            parts.append(str(description))
-        shortcut = node.get("shortcut")
-        if shortcut:
-            parts.append(str(shortcut))
     parts.extend(states)
+    # Description and shortcut read on every verbosity — NVDA reads both by
+    # default, and they were the only real content of "Detailed" here.
+    description = node.get("description")
+    if description:
+        parts.append(str(description))
+    shortcut = node.get("shortcut")
+    if shortcut:
+        parts.append(str(shortcut))
     return ", ".join(part for part in parts if part)
