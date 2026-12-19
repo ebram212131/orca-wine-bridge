@@ -26,6 +26,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "bridge.h"
+#include "bridge_snapshot.h"
 #include <tlhelp32.h>
 #include <stdarg.h>
 
@@ -181,7 +182,7 @@ void append_wbuf(wchar_t *dst, size_t dstChars, const wchar_t *src) {
  * payload does: "&&" is a literal ampersand, a single "&" marks the
  * accelerator key and never reaches speech — the Open dialog's labels read
  * "Look in: File name: Files of type:", not "Look &in: File &name:". */
-static void strip_accel(wchar_t *text, size_t cap) {
+void strip_accel(wchar_t *text, size_t cap) {
     size_t j = 0;
     for (size_t i = 0; text[i] && j + 1 < cap; i++) {
         if (text[i] == L'&') {
@@ -229,231 +230,39 @@ void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
         return;
     }
 
-    wchar_t cls[128] = L"";
-    GetClassNameW(hwnd, cls, 128);
-
-    wchar_t wtext[512] = L"";
-    if (idChild == CHILDID_SELF && itemHandle == 0) {
-        GetWindowTextW(hwnd, wtext, 512);
-        if (_wcsicmp(cls, L"Static") == 0) {
-            LONG st = GetWindowLongW(hwnd, GWL_STYLE) & SS_TYPEMASK;
-            if (st == SS_ICON || st == SS_BITMAP || wtext[0] == 0xFFFF) {
-                wtext[0] = L'\0';
-            }
-        }
-    }
-
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-
-    RECT rc = {0, 0, 0, 0};
-    GetWindowRect(hwnd, &rc);
-
-    BSTR accName = NULL;
-    BSTR accVal = NULL;
-    BSTR accDesc = NULL;
-    LONG accChildren = 0;
+    /* Linda-style rebuild: one snapshot carries role/states as NVDA
+     * controlTypes names plus every property; serialize_node_full is now
+     * a thin wrapper over the snapshot resolver and serializer. */
+    CtlSnapshot snap;
+    ctl_snapshot_init(&snap, hwnd,
+                      idObject == OBJID_WINDOW ? OBJID_CLIENT : idObject,
+                      idChild, itemHandle);
 
     ControlProps props;
     memset(&props, 0, sizeof(props));
+    ctl_snapshot_resolve(&snap, ev_ia, &props);
 
-    IAccessible *ia = ev_ia;
-    BOOL release_ia = FALSE;
-    if (!ia) {
-        HRESULT hrIa = AccessibleObjectFromWindow(
-            hwnd, (DWORD)(idObject != 0 ? idObject : OBJID_CLIENT),
-            &IID_IAccessible, (void **)&ia);
-        if (SUCCEEDED(hrIa) && ia) {
-            release_ia = TRUE;
-        } else {
-            ia = NULL;
-        }
-    }
-
-    VARIANT varChild;
-    VariantInit(&varChild);
-    if (ia) {
-        varChild.vt = VT_I4;
-        varChild.lVal = idChild;
-        IAccessible_get_accName(ia, varChild, &accName);
-        IAccessible_get_accValue(ia, varChild, &accVal);
-        IAccessible_get_accDescription(ia, varChild, &accDesc);
-        VARIANT vRole, vState;
-        VariantInit(&vRole);
-        VariantInit(&vState);
-        if (SUCCEEDED(IAccessible_get_accRole(ia, varChild, &vRole)) && vRole.vt == VT_I4) {
-            props.role = vRole.lVal;
-        }
-        if (SUCCEEDED(IAccessible_get_accState(ia, varChild, &vState)) && vState.vt == VT_I4) {
-            props.states = vState.lVal;
-        }
-        if (idChild == CHILDID_SELF) {
-            IAccessible_get_accChildCount(ia, &accChildren);
-        }
-        query_msaa_extra(ia, idChild, &props);
-        VariantClear(&vRole);
-        VariantClear(&vState);
-        if (release_ia) IAccessible_Release(ia);
-    }
-
-    /* Direct Win32 / CommCtrl enrichment */
-    inspect_win32_control(hwnd, cls, pid, idChild, itemHandle, &props);
-
-    /* UIA enrichment for every control — the official Linda walker reads the
-     * UIA properties unconditionally, so the toggle/selection/expand state,
-     * the accelerator key, the set position, the description and the password
-     * flag of modern controls arrive even when MSAA already had a name. */
-    BSTR uiaName = NULL;
-    BSTR uiaVal = NULL;
-    BSTR uiaDesc = NULL;
-    if (g_uia) {
-        enrich_uia_control(hwnd, idChild, &props, &uiaName, &uiaVal, &uiaDesc);
-    }
-
-    wchar_t *editText = NULL;
-    DWORD selStart = 0, selEnd = 0;
-    if (idChild == CHILDID_SELF &&
-        (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"RichEdit20W") == 0 ||
-         _wcsicmp(cls, L"RichEdit20A") == 0 || _wcsicmp(cls, L"RICHEDIT50W") == 0 ||
-         _wcsicmp(cls, L"RICHEDIT50A") == 0 || _wcsicmp(cls, L"RichEdit60W") == 0)) {
-        editText = read_edit_text(hwnd, &selStart, &selEnd);
-    }
-
-    const wchar_t *bestName = props.haveName ? props.name
-                            : (accName ? accName : (uiaName ? uiaName : (wtext[0] ? wtext : NULL)));
-    const wchar_t *bestVal = editText ? editText
-                           : (props.haveVal ? props.value : (accVal ? accVal : uiaVal));
-
-    wchar_t dlgDesc[512] = L"";
-    if (!accDesc && idChild == CHILDID_SELF && _wcsicmp(cls, L"#32770") == 0) {
-        HWND ch = GetWindow(hwnd, GW_CHILD);
-        while (ch) {
-            if (IsWindowVisible(ch)) {
-                wchar_t ccls[64] = L"";
-                GetClassNameW(ch, ccls, 64);
-                if (_wcsicmp(ccls, L"Static") == 0) {
-                    LONG sst = GetWindowLongW(ch, GWL_STYLE) & SS_TYPEMASK;
-                    if (sst != SS_ICON && sst != SS_BITMAP) {
-                        wchar_t stxt[256] = L"";
-                        GetWindowTextW(ch, stxt, 256);
-                        if (stxt[0] && stxt[0] != 0xFFFF) {
-                            strip_accel(stxt, 256);
-                            if (dlgDesc[0]) append_wbuf(dlgDesc, 512, L" ");
-                            append_wbuf(dlgDesc, 512, stxt);
-                        }
-                    }
-                }
-            }
-            ch = GetWindow(ch, GW_HWNDNEXT);
-        }
-    }
-    const wchar_t *bestDesc = accDesc ? accDesc
-                            : (uiaDesc ? uiaDesc : (dlgDesc[0] ? dlgDesc : NULL));
-
-    int directChildren = 0;
-    if (idChild == CHILDID_SELF && itemHandle == 0) {
-        HWND ch = GetWindow(hwnd, GW_CHILD);
-        while (ch) {
-            directChildren++;
-            ch = GetWindow(ch, GW_HWNDNEXT);
-        }
-    }
-
-    RECT bestRect = props.haveRect ? props.itemRect : rc;
-
+    /* Numeric role/states for the dedupe bookkeeping (ReportedNode):
+     * props->role/states hold the final MSAA numbers after resolution. */
     if (outInfo) {
         outInfo->hwnd = hwnd;
         outInfo->idChild = idChild;
         outInfo->itemHandle = itemHandle;
         outInfo->role = props.role;
         outInfo->states = props.states;
-        outInfo->selStart = selStart;
-        outInfo->selEnd = selEnd;
-        if (bestName) wcsncpy(outInfo->name, bestName, 511);
+        outInfo->selStart = snap.has_caret ? snap.caret_start : 0;
+        outInfo->selEnd = snap.has_caret ? snap.caret_end : 0;
+        if (snap.has_name) wcsncpy(outInfo->name, snap.name, 511);
         else outInfo->name[0] = L'\0';
         outInfo->name[511] = L'\0';
-        if (bestVal) wcsncpy(outInfo->value, bestVal, 511);
+        if (snap.has_value) wcsncpy(outInfo->value, snap.value, 511);
         else outInfo->value[0] = L'\0';
         outInfo->value[511] = L'\0';
     }
 
-    char tmp[320];
-    snprintf(tmp, sizeof(tmp),
-             "{\"hwnd\":\"0x%llx\",\"pid\":%lu,\"idChild\":%ld,\"itemHandle\":\"0x%llx\",\"className\":",
-             (unsigned long long)(ULONG_PTR)hwnd, pid, idChild, (unsigned long long)itemHandle);
-    append_str(buf, cap, len, tmp);
-    append_json_wstr(buf, cap, len, cls);
-
-    append_str(buf, cap, len, ",\"name\":");
-    append_json_wstr(buf, cap, len, bestName);
-
-    append_str(buf, cap, len, ",\"value\":");
-    append_json_wstr(buf, cap, len, bestVal);
-
-    append_str(buf, cap, len, ",\"description\":");
-    append_json_wstr(buf, cap, len, bestDesc);
-
-    if (props.shortcut[0]) {
-        append_str(buf, cap, len, ",\"shortcut\":");
-        append_json_wstr(buf, cap, len, props.shortcut);
-    }
-
-    if (props.row > 0 || props.col > 0) {
-        snprintf(tmp, sizeof(tmp),
-                 ",\"table\":{\"row\":%d,\"col\":%d,\"rowSpan\":%d,\"colSpan\":%d}",
-                 props.row, props.col, props.rowSpan > 0 ? props.rowSpan : 1,
-                 props.colSpan > 0 ? props.colSpan : 1);
-        append_str(buf, cap, len, tmp);
-    }
-
-    /* The nearest titled #32770 dialog ancestor — the extension announces
-     * the dialog the control lives in once, NVDA focus-chain style. */
-    {
-        HWND up = hwnd;
-        HWND found = NULL;
-        for (int i = 0; i < 8 && up; i++) {
-            up = GetAncestor(up, GA_PARENT);
-            if (!up) break;
-            wchar_t ucls[64] = L"";
-            GetClassNameW(up, ucls, 64);
-            if (_wcsicmp(ucls, L"#32770") == 0) {
-                found = up;
-                break;
-            }
-        }
-        if (found) {
-            wchar_t dtitle[256] = L"";
-            GetWindowTextW(found, dtitle, 256);
-            if (dtitle[0] && dtitle[0] != 0xFFFF) {
-                strip_accel(dtitle, 256);
-                if (dtitle[0]) {
-                    append_str(buf, cap, len, ",\"dialog\":");
-                    append_json_wstr(buf, cap, len, dtitle);
-                }
-            }
-        }
-    }
-
-    snprintf(tmp, sizeof(tmp),
-             ",\"role\":%ld,\"states\":%ld,\"uiaControlType\":%d,"
-             "\"pos\":[%d,%d,%d],"
-             "\"caret\":[%lu,%lu],"
-             "\"rect\":[%ld,%ld,%ld,%ld],\"childCount\":%d,\"accChildCount\":%ld}",
-             props.role, props.states, props.uiaType,
-             props.posIdx, props.posTotal, props.posLevel,
-             selStart, selEnd,
-             bestRect.left, bestRect.top, bestRect.right - bestRect.left, bestRect.bottom - bestRect.top,
-             directChildren, accChildren);
-    append_str(buf, cap, len, tmp);
-
-    if (editText) free(editText);
-    if (accName) SysFreeString(accName);
-    if (accVal) SysFreeString(accVal);
-    if (accDesc) SysFreeString(accDesc);
-    if (uiaName) SysFreeString(uiaName);
-    if (uiaVal) SysFreeString(uiaVal);
-    if (uiaDesc) SysFreeString(uiaDesc);
+    ctl_snapshot_to_json(&snap, buf, cap, len);
 }
+
 
 void serialize_node(HWND hwnd, LONG idObject, LONG idChild,
                     char **buf, size_t *cap, size_t *len) {

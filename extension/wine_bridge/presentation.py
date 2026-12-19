@@ -17,11 +17,15 @@ import re
 from typing import Any
 
 # MSAA role IDs -> readable labels (from Win32 oleacc.h)
+# Corrected MSAA role table (oleacc.h — the old table was shifted by one
+# from 0x1C onward: push buttons announced as "check box" and so on).
 _MSAA_ROLE_MAP: dict[int, str] = {
     0x01: "title bar",
     0x02: "menu bar",
     0x03: "scroll bar",
     0x04: "grip",
+    0x05: "sound",
+    0x06: "cursor",
     0x07: "caret",
     0x08: "alert",
     0x09: "window",
@@ -41,42 +45,44 @@ _MSAA_ROLE_MAP: dict[int, str] = {
     0x19: "column header",
     0x1A: "row header",
     0x1B: "tear off menu",
-    0x1C: "table row",
-    0x1D: "table cell",
-    0x1E: "link",
-    0x1F: "help balloon",
-    0x20: "character",
-    0x21: "list",
-    0x22: "list item",
-    0x23: "tree",
-    0x24: "tree item",
-    0x25: "page tab",
-    0x26: "page",
-    0x27: "indicator",
-    0x28: "image",
-    0x29: "text",
-    0x2A: "edit field",
-    0x2B: "push button",
-    0x2C: "check box",
-    0x2D: "radio button",
-    0x2E: "combo box",
+    0x1C: "table column",
+    0x1D: "table row",
+    0x1E: "table cell",
+    0x1F: "link",
+    0x20: "help balloon",
+    0x21: "character",
+    0x22: "list",
+    0x23: "list item",
+    0x24: "tree",
+    0x25: "tree item",
+    0x26: "page tab",
+    0x27: "page",
+    0x28: "indicator",
+    0x29: "image",
+    0x2A: "text",
+    0x2B: "edit field",
+    0x2C: "push button",
+    0x2D: "check box",
+    0x2E: "radio button",
     0x2F: "combo box",
-    0x30: "progress bar",
-    0x31: "dial",
-    0x32: "hot key field",
-    0x33: "slider",
-    0x34: "spin button",
-    0x35: "diagram",
-    0x36: "animation",
-    0x37: "equation",
-    0x38: "drop down button",
-    0x39: "menu button",
-    0x3A: "drop down grid button",
-    0x3C: "page tab list",
-    0x3D: "clock",
-    0x3E: "split button",
-    0x3F: "IP address",
-    0x40: "outline button",
+    0x30: "combo box",
+    0x31: "progress bar",
+    0x32: "dial",
+    0x33: "hot key field",
+    0x34: "slider",
+    0x35: "spin button",
+    0x36: "diagram",
+    0x37: "animation",
+    0x38: "equation",
+    0x39: "drop down button",
+    0x3A: "menu button",
+    0x3B: "drop down grid button",
+    0x3C: "white space",
+    0x3D: "page tab list",
+    0x3E: "clock",
+    0x3F: "split button",
+    0x40: "IP address",
+    0x41: "tree view button",
 }
 
 # Win32 className fallback (used when Wine's oleacc returns generic ROLE_SYSTEM_CLIENT = 0x0A)
@@ -131,37 +137,38 @@ _UIA_ROLE_MAP: dict[int, str] = {
     50006: "image",
     50007: "list item",
     50008: "list",
-    50009: "menu bar",
-    50010: "menu item",
-    50011: "menu",
+    50009: "menu",
+    50010: "menu bar",
+    50011: "menu item",
     50012: "progress bar",
     50013: "radio button",
     50014: "scroll bar",
     50015: "slider",
     50016: "spin button",
     50017: "status bar",
-    50018: "page tab list",
-    50019: "page tab",
+    50018: "page tab",
+    50019: "page tab list",
     50020: "text",
     50021: "tool bar",
     50022: "tooltip",
     50023: "tree",
     50024: "tree item",
-    50025: "unknown",
+    50025: "custom",
     50026: "grouping",
     50027: "thumb",
-    50028: "table",
+    50028: "data grid",
     50029: "data item",
     50030: "document",
     50031: "split button",
     50032: "window",
     50033: "panel",
     50034: "header",
-    50035: "column header",
+    50035: "header item",
     50036: "table",
     50037: "title bar",
     50038: "separator",
     50040: "tool bar",
+    50041: "header item",
 }
 
 # MSAA state bitmask -> readable label
@@ -186,6 +193,134 @@ _MSAA_STATE_MAP: list[tuple[int, str]] = [
 ]
 _STATE_FOCUSABLE = 0x00100000
 
+# --- Linda-style snapshot fields (v2.3.0+) --------------------------------
+# The agent resolves roles/states Wine-side into NVDA controlTypes names
+# ("BUTTON", "CHECKBOX", "FOCUSED", ...) — see wine-agent/bridge_snapshot.c.
+# These tables translate those finished names into Orca speech labels; the
+# numeric maps above remain only as a fallback for agents older than v2.3.
+
+_NVDA_ROLE_LABELS: dict[str, str] = {
+    "UNKNOWN": "unknown",
+    "WINDOW": "window",
+    "TITLEBAR": "title bar",
+    "PANE": "panel",
+    "DIALOG": "dialog",
+    "CHECKBOX": "check box",
+    "RADIOBUTTON": "radio button",
+    "STATICTEXT": "text",
+    "EDITABLETEXT": "edit field",
+    "PASSWORDEDIT": "password field",
+    "BUTTON": "push button",
+    "MENUBAR": "menu bar",
+    "MENUITEM": "menu item",
+    "POPUPMENU": "menu",
+    "MENU": "menu",
+    "COMBOBOX": "combo box",
+    "DROPLIST": "combo box",
+    "LIST": "list",
+    "LISTITEM": "list item",
+    "GRAPHIC": "image",
+    "TOOLTIP": "tooltip",
+    "LINK": "link",
+    "TREEVIEW": "tree",
+    "TREEVIEWITEM": "tree item",
+    "TAB": "page tab",
+    "TABCONTROL": "page tab list",
+    "SLIDER": "slider",
+    "PROGRESSBAR": "progress bar",
+    "SCROLLBAR": "scroll bar",
+    "STATUSBAR": "status bar",
+    "TABLE": "table",
+    "DATAGRID": "data grid",
+    "DATAITEM": "data item",
+    "TABLECELL": "table cell",
+    "TABLECOLUMN": "table column",
+    "TABLEROW": "table row",
+    "TABLECOLUMNHEADER": "column header",
+    "TABLEROWHEADER": "row header",
+    "HEADER": "header",
+    "HEADERITEM": "header item",
+    "FRAME": "frame",
+    "TOOLBAR": "tool bar",
+    "DROPDOWNBUTTON": "drop down button",
+    "MENUBUTTON": "menu button",
+    "SPLITBUTTON": "split button",
+    "DROPDOWNBUTTONGRID": "drop down grid button",
+    "TOGGLEBUTTON": "toggle button",
+    "SEPARATOR": "separator",
+    "GROUPING": "grouping",
+    "PROPERTYPAGE": "page",
+    "ALERT": "alert",
+    "ANIMATION": "animation",
+    "CALENDAR": "calendar",
+    "CANVAS": "canvas",
+    "CAPTION": "caption",
+    "CARET": "caret",
+    "CHARACTER": "character",
+    "CHART": "chart",
+    "CLOCK": "clock",
+    "CURSOR": "cursor",
+    "DIAL": "dial",
+    "DIAGRAM": "diagram",
+    "DOCUMENT": "document",
+    "APPLICATION": "application",
+    "EQUATION": "equation",
+    "FOOTER": "footer",
+    "FOOTNOTE": "footnote",
+    "FORM": "form",
+    "GRIP": "grip",
+    "HEADING": "heading",
+    "HELPBALLOON": "help balloon",
+    "HOTKEYFIELD": "hot key field",
+    "ICON": "icon",
+    "IPADDRESS": "IP address",
+    "LABEL": "label",
+    "MATH": "math",
+    "NOTE": "note",
+    "PAGE": "page",
+    "PARAGRAPH": "paragraph",
+    "RADIOMENUITEM": "radio menu item",
+    "CHECKMENUITEM": "check menu item",
+    "SECTION": "section",
+    "SOUND": "sound",
+    "TERMINAL": "terminal",
+    "THUMB": "thumb",
+    "TREEVIEWBUTTON": "tree view button",
+    "TEAROFFMENU": "tear off menu",
+    "WHITESPACE": "white space",
+    "MARQUEED": "marquee",
+    "BORDER": "border",
+    "HOTTRACKED": "hot tracked",
+}
+
+_NVDA_STATE_LABELS: dict[str, str] = {
+    "UNAVAILABLE": "unavailable",
+    "SELECTED": "selected",
+    "FOCUSED": "focused",
+    "PRESSED": "pressed",
+    "CHECKED": "checked",
+    "HALFCHECKED": "half checked",
+    "READONLY": "read only",
+    "HOTTRACKED": "hot tracked",
+    "DEFAULT": "default button",
+    "EXPANDED": "expanded",
+    "COLLAPSED": "collapsed",
+    "BUSY": "busy",
+    "MARQUEED": "marquee",
+    "ANIMATED": "animated",
+    "INVISIBLE": "invisible",
+    "OFFSCREEN": "offscreen",
+    "SIZEABLE": "sizable",
+    "MOVEABLE": "moveable",
+    "FOCUSABLE": "focusable",
+    "SELECTABLE": "selectable",
+    "LINKED": "linked",
+    "VISITED": "visited",
+    "MULTISELECTABLE": "multi selectable",
+    "PROTECTED": "protected",
+    "HASPOPUP": "has popup",
+}
+
 
 def _role_words(text: str) -> list[str]:
     """Lowercased word list of a name/role label ("Push Button" -> ["push", "button"])."""
@@ -209,8 +344,18 @@ def role_in_name(name: str, role: str) -> bool:
 
 
 def resolve_role(node: dict[str, Any]) -> str:
-    """Return a readable role label for a bridge node (port of WineNVDAObject._get_role)."""
-    msaa_role = int(node.get("role") or 0)
+    """Return a readable role label for a bridge node.
+
+    v2.3 agents resolve the role Wine-side (Linda model): node["role"] is
+    already an NVDA controlTypes name ("BUTTON", "CHECKBOX", ...) — the
+    label table below turns it into Orca speech wording. Agents older than
+    v2.3 carry the MSAA role number, and the numeric tables (kept below)
+    resolve it instead.
+    """
+    raw_role = node.get("role")
+    if isinstance(raw_role, str) and raw_role:
+        return _NVDA_ROLE_LABELS.get(raw_role.upper(), "unknown")
+    msaa_role = int(raw_role or 0)
     if msaa_role in _MSAA_ROLE_MAP:
         return _MSAA_ROLE_MAP[msaa_role]
     cls = str(node.get("className") or "").lower()
@@ -236,8 +381,26 @@ def resolve_role(node: dict[str, Any]) -> str:
 
 
 def resolve_states(node: dict[str, Any], detailed: bool = False) -> list[str]:
-    """Return the readable state labels of a bridge node (port of WineNVDAObject._get_states)."""
-    bits = int(node.get("states") or 0)
+    """Return the readable state labels of a bridge node.
+
+    v2.3 agents send node["states"] as a list of NVDA controlTypes state
+    names (["FOCUSED", "CHECKED", ...]) — Wine-side resolved, Linda model.
+    Agents older than v2.3 send the MSAA bitmask; the numeric table below
+    resolves that instead.
+    """
+    raw = node.get("states")
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        labels = []
+        for name in raw:
+            if not isinstance(name, str):
+                continue
+            label = _NVDA_STATE_LABELS.get(name.upper())
+            if label and label not in labels:
+                labels.append(label)
+        if detailed and "focusable" not in labels:
+            labels.append("focusable")
+        return labels
+    bits = int(raw or 0)
     labels = [label for mask, label in _MSAA_STATE_MAP if bits & mask]
     if detailed and bits & _STATE_FOCUSABLE:
         labels.append("focusable")
@@ -245,9 +408,31 @@ def resolve_states(node: dict[str, Any], detailed: bool = False) -> list[str]:
 
 
 def _position_parts(node: dict[str, Any]) -> list[str]:
-    """Return "item x of y" / "level n" fragments for a node."""
-    pos = node.get("pos")
+    """Return "item x of y" / "level n" fragments for a node.
+
+    v2.3 agents (Linda model) send "posInSet"/"setSize"/"level" fields;
+    older agents packed them into the "pos" array.
+    """
+    pos_in_set = node.get("posInSet")
+    size_in_set = node.get("setSize")
+    level = node.get("level")
     parts: list[str] = []
+    if pos_in_set is not None or size_in_set is not None:
+        try:
+            idx = int(pos_in_set or 0)
+            total = int(size_in_set or 0)
+        except (TypeError, ValueError):
+            idx = total = 0
+        if idx > 0 and total > 0:
+            parts.append(f"{idx} of {total}")
+        try:
+            lvl = int(level or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        if lvl > 0:
+            parts.append(f"level {lvl}")
+        return parts
+    pos = node.get("pos")
     if isinstance(pos, list) and len(pos) >= 2:
         try:
             idx = int(pos[0])
@@ -398,20 +583,35 @@ def format_node(node: dict[str, Any], event: str = "focus", verbosity: str = "br
     # NVDA/Linda-style negative states: an unchecked check box is announced
     # as "not checked", and a selectable item that lost the selection says
     # "not selected" — silence would read as "still selected" to many users.
-    try:
-        bits = int(node.get("states") or 0)
-    except (TypeError, ValueError):
-        bits = 0
-    if role == "check box" and not (bits & 0x00000010) and not (bits & 0x00000020):
-        states.append("not checked")
-    elif role == "radio button" and not (bits & 0x00000002):
-        states.append("not selected")
-    elif (
-        role in ("list item", "tree item", "table cell", "table row", "page tab")
-        and (bits & 0x00200000)
-        and not (bits & 0x00000002)
-    ):
-        states.append("not selected")
+    raw_states = node.get("states")
+    if isinstance(raw_states, (list, tuple, set, frozenset)):
+        # Linda model: states are names; check membership directly.
+        names = {str(s).upper() for s in raw_states if isinstance(s, str)}
+        if role == "check box" and "CHECKED" not in names and "HALFCHECKED" not in names:
+            states.append("not checked")
+        elif role == "radio button" and "CHECKED" not in names and "SELECTED" not in names:
+            states.append("not selected")
+        elif (
+            role in ("list item", "tree item", "table cell", "table row", "page tab")
+            and "SELECTABLE" in names
+            and "SELECTED" not in names
+        ):
+            states.append("not selected")
+    else:
+        try:
+            bits = int(raw_states or 0)
+        except (TypeError, ValueError):
+            bits = 0
+        if role == "check box" and not (bits & 0x00000010) and not (bits & 0x00000020):
+            states.append("not checked")
+        elif role == "radio button" and not (bits & 0x00000002):
+            states.append("not selected")
+        elif (
+            role in ("list item", "tree item", "table cell", "table row", "page tab")
+            and (bits & 0x00200000)
+            and not (bits & 0x00000002)
+        ):
+            states.append("not selected")
 
     parts: list[str] = []
     if _is_editable(node, role):

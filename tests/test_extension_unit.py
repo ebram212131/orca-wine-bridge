@@ -48,9 +48,10 @@ def _present_log(ext: WineBridge) -> list[str]:
 
 class PresentationTests(unittest.TestCase):
     def test_role_from_msaa_id(self):
-        self.assertEqual(resolve_role({"role": 0x2B}), "push button")
-        self.assertEqual(resolve_role({"role": 0x2C}), "check box")
-        self.assertEqual(resolve_role({"role": 0x2A}), "edit field")
+        self.assertEqual(resolve_role({"role": 0x2C}), "push button")
+        self.assertEqual(resolve_role({"role": 0x2D}), "check box")
+        self.assertEqual(resolve_role({"role": 0x2B}), "edit field")
+        self.assertEqual(resolve_role({"role": 0x2A}), "text")
 
     def test_role_from_class_fallback(self):
         self.assertEqual(resolve_role({"role": 0x0A, "className": "Edit"}), "edit field")
@@ -73,19 +74,19 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(resolve_states({"states": 0x00100000}, detailed=True), ["focusable"])
 
     def test_focus_brief(self):
-        text = format_node({"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}, event="focus")
+        text = format_node({"name": "OK", "role": 0x2C, "className": "Button", "states": 0x100004}, event="focus")
         self.assertEqual(text, "OK, push button")
 
     def test_focus_checked_checkbox(self):
-        text = format_node({"name": "Enable sound", "role": 0x2C, "states": 0x10}, event="focus")
+        text = format_node({"name": "Enable sound", "role": 0x2D, "states": 0x10}, event="focus")
         self.assertEqual(text, "Enable sound, check box, checked")
 
     def test_focus_list_item_position(self):
-        node = {"name": "File.txt", "role": 0x22, "states": 0x2, "pos": [2, 5]}
+        node = {"name": "File.txt", "role": 0x23, "states": 0x2, "pos": [2, 5]}
         self.assertEqual(format_node(node, event="selection"), "File.txt, list item, 2 of 5, selected")
 
     def test_tree_level(self):
-        node = {"name": "Documents", "role": 0x24, "states": 0x400, "pos": [1, 0, 2]}
+        node = {"name": "Documents", "role": 0x25, "states": 0x400, "pos": [1, 0, 2]}
         self.assertEqual(format_node(node, event="focus"), "Documents, tree item, level 2, collapsed")
 
     def test_window_focus_is_title_only(self):
@@ -94,7 +95,7 @@ class PresentationTests(unittest.TestCase):
     def test_edit_field_focus_announces_line(self):
         node = {
             "name": "Untitled - Editor",
-            "role": 0x2A,
+            "role": 0x2B,
             "className": "RichEdit20W",
             "value": "first line\nsecond line\nthird line",
             "caret": [17],
@@ -115,7 +116,7 @@ class PresentationTests(unittest.TestCase):
     def test_value_change(self):
         self.assertEqual(format_node({"value": "42"}, event="valueChange"), "42")
         self.assertEqual(
-            format_node({"name": "Volume", "role": 0x33, "value": "42"}, event="valueChange", verbosity="detailed"),
+            format_node({"name": "Volume", "role": 0x34, "value": "42"}, event="valueChange", verbosity="detailed"),
             "Volume, slider, 42",
         )
 
@@ -125,21 +126,21 @@ class PresentationTests(unittest.TestCase):
     def test_state_change_never_says_focused(self):
         # The state change the focus bit itself raises used to read the
         # control again with "focused" appended; Orca never says "focused".
-        text = format_node({"name": "OK", "role": 0x2B, "states": 0x100004}, event="stateChange")
+        text = format_node({"name": "OK", "role": 0x2C, "states": 0x100004}, event="stateChange")
         self.assertEqual(text, "OK, push button")
 
     def test_role_not_repeated_when_name_carries_it(self):
         self.assertEqual(
-            format_node({"name": "Hello button", "role": 0x2B, "className": "Button"}, event="focus"),
+            format_node({"name": "Hello button", "role": 0x2C, "className": "Button"}, event="focus"),
             "Hello button",
         )
         self.assertEqual(
-            format_node({"name": "Sound check box", "role": 0x2C}, event="focus"),
+            format_node({"name": "Sound check box", "role": 0x2D}, event="focus"),
             "Sound check box, not checked",
         )
 
     def test_role_still_announced_when_name_differs(self):
-        text = format_node({"name": "Apply all", "role": 0x2B, "states": 0}, event="focus")
+        text = format_node({"name": "Apply all", "role": 0x2C, "states": 0}, event="focus")
         self.assertEqual(text, "Apply all, push button")
 
     def test_role_in_name_matching(self):
@@ -149,7 +150,7 @@ class PresentationTests(unittest.TestCase):
         self.assertFalse(role_in_name("", "push button"))
 
     def test_detailed_adds_description_and_shortcut(self):
-        node = {"name": "Save", "role": 0x2B, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
+        node = {"name": "Save", "role": 0x2C, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
         text = format_node(node, event="focus", verbosity="detailed")
         self.assertEqual(text, "Save, push button, Saves the file, Ctrl+S")
 
@@ -184,40 +185,40 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(format_node(node, event="caret", prev_caret=2), "")
 
     def test_unchecked_checkbox_says_not_checked(self):
-        text = format_node({"name": "Enable sound", "role": 0x2C, "states": 0}, event="focus")
+        text = format_node({"name": "Enable sound", "role": 0x2D, "states": 0}, event="focus")
         self.assertEqual(text, "Enable sound, check box, not checked")
 
     def test_half_checked_checkbox_is_not_negative(self):
-        text = format_node({"name": "Mixed", "role": 0x2C, "states": 0x20}, event="focus")
+        text = format_node({"name": "Mixed", "role": 0x2D, "states": 0x20}, event="focus")
         self.assertEqual(text, "Mixed, check box, half checked")
 
     def test_unselected_radio_says_not_selected(self):
         self.assertEqual(
-            format_node({"name": "Layout", "role": 0x2D, "states": 0}, event="focus"),
+            format_node({"name": "Layout", "role": 0x2E, "states": 0}, event="focus"),
             "Layout, radio button, not selected",
         )
         self.assertEqual(
-            format_node({"name": "Layout", "role": 0x2D, "states": 0x2}, event="focus"),
+            format_node({"name": "Layout", "role": 0x2E, "states": 0x2}, event="focus"),
             "Layout, radio button, selected",
         )
 
     def test_selectable_list_item_without_selection(self):
-        text = format_node({"name": "a.txt", "role": 0x22, "states": 0x00200000}, event="focus")
+        text = format_node({"name": "a.txt", "role": 0x23, "states": 0x00200000}, event="focus")
         self.assertEqual(text, "a.txt, list item, not selected")
 
     def test_brief_reads_description_and_shortcut(self):
-        node = {"name": "Save", "role": 0x2B, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
+        node = {"name": "Save", "role": 0x2C, "description": "Saves the file", "shortcut": "Ctrl+S", "states": 0}
         self.assertEqual(
             format_node(node, event="focus"),
             "Save, push button, Saves the file, Ctrl+S",
         )
 
     def test_linda_role_labels(self):
-        self.assertEqual(resolve_role({"role": 0x39}), "menu button")
-        self.assertEqual(resolve_role({"role": 0x38}), "drop down button")
+        self.assertEqual(resolve_role({"role": 0x3A}), "menu button")
+        self.assertEqual(resolve_role({"role": 0x39}), "drop down button")
         self.assertEqual(resolve_role({"role": 0x01}), "title bar")
-        self.assertEqual(resolve_role({"role": 0x3F}), "IP address")
-        self.assertEqual(resolve_role({"role": 0x40}), "outline button")
+        self.assertEqual(resolve_role({"role": 0x40}), "IP address")
+        self.assertEqual(resolve_role({"role": 0x41}), "tree view button")
 
     def test_web_document_classes(self):
         self.assertEqual(resolve_role({"role": 0x0A, "className": "Internet Explorer_Server"}), "document")
@@ -225,7 +226,7 @@ class PresentationTests(unittest.TestCase):
 
     def test_uia_header_roles(self):
         self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50034}), "header")
-        self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50035}), "column header")
+        self.assertEqual(resolve_role({"role": 0x0A, "uiaControlType": 50035}), "header item")
 
     def test_linda_state_labels(self):
         self.assertEqual(resolve_states({"states": 0x00400000}), ["linked"])
@@ -297,14 +298,14 @@ class ExtensionTests(unittest.TestCase):
 
     def test_focus_event_presentation_and_tracking(self):
         self.ext._active_prefix = "/prefix"
-        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        node = {"name": "OK", "role": 0x2C, "className": "Button", "states": 0x100004}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": node})
         self.assertEqual(_speak_log(self.ext), ["OK, push button"])
         self.assertEqual(self.ext._last_focus_node, node)
 
     def test_duplicate_focus_event_is_spoken_once(self):
         self.ext._active_prefix = "/prefix"
-        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        node = {"name": "OK", "role": 0x2C, "className": "Button", "states": 0x100004}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
         # The focus-bit state change right after focus reads the same text.
         self.ext._on_wine_event("/prefix", {"event": "stateChange", "node": dict(node)})
@@ -312,25 +313,25 @@ class ExtensionTests(unittest.TestCase):
 
     def test_next_button_still_spoken(self):
         self.ext._active_prefix = "/prefix"
-        first = {"hwnd": "0x1", "name": "OK", "role": 0x2B, "className": "Button"}
-        second = {"hwnd": "0x2", "name": "Cancel", "role": 0x2B, "className": "Button"}
+        first = {"hwnd": "0x1", "name": "OK", "role": 0x2C, "className": "Button"}
+        second = {"hwnd": "0x2", "name": "Cancel", "role": 0x2C, "className": "Button"}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": first})
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": second})
         self.assertEqual(_speak_log(self.ext), ["OK, push button", "Cancel, push button"])
 
     def test_refresh_force_repeats_announcement(self):
         self.ext._active_prefix = "/prefix"
-        node = {"name": "OK", "role": 0x2B, "className": "Button", "states": 0x100004}
+        node = {"name": "OK", "role": 0x2C, "className": "Button", "states": 0x100004}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
         self.ext._present_node("focus", dict(node), force=True)
         self.assertEqual(_speak_log(self.ext), ["OK, push button", "OK, push button"])
 
     def test_dialog_context_announced_once_per_dialog(self):
         self.ext._active_prefix = "/prefix"
-        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2A, "className": "Edit", "states": 0, "dialog": "Open"}
+        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2B, "className": "Edit", "states": 0, "dialog": "Open"}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
         self.ext._on_wine_event(
-            "/prefix", {"event": "focus", "node": dict(node, name="Cancel", role=0x2B, className="Button")}
+            "/prefix", {"event": "focus", "node": dict(node, name="Cancel", role=0x2C, className="Button")}
         )
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node, hwnd="0x9", dialog="Font")})
         spoken = _speak_log(self.ext)
@@ -340,7 +341,7 @@ class ExtensionTests(unittest.TestCase):
 
     def test_foreground_resets_dialog_context(self):
         self.ext._active_prefix = "/prefix"
-        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2A, "className": "Edit", "states": 0, "dialog": "Open"}
+        node = {"hwnd": "0x1", "name": "File name:", "role": 0x2B, "className": "Edit", "states": 0, "dialog": "Open"}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
         self.ext._on_wine_event("/prefix", {"event": "foreground", "node": {"name": "Notepad", "role": 0x09}})
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": dict(node)})
@@ -385,7 +386,7 @@ class ExtensionTests(unittest.TestCase):
         # press already reads the crossed character instead of the line.
         self.ext._active_prefix = "/prefix"
         base = {"hwnd": "0x1", "idChild": 0, "itemHandle": "0x0", "className": "Edit"}
-        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2A, states=0))
+        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2B, states=0))
         self.ext._present_event_text("caret", dict(base, value="hello", caret=[3, 3]))
         self.assertEqual(_speak_log(self.ext), ["hello, edit field", "l"])
 
@@ -394,7 +395,7 @@ class ExtensionTests(unittest.TestCase):
         # that collapses double focus announcements must not touch caret reads.
         self.ext._active_prefix = "/prefix"
         base = {"hwnd": "0x1", "idChild": 0, "itemHandle": "0x0", "className": "Edit"}
-        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2A, states=0))
+        self.ext._present_event_text("focus", dict(base, value="hello", caret=[2, 2], role=0x2B, states=0))
         self.ext._present_event_text("caret", dict(base, value="hello", caret=[3, 3]))
         self.ext._present_event_text("caret", dict(base, value="hello", caret=[4, 4]))
         self.assertEqual(_speak_log(self.ext), ["hello, edit field", "l", "l"])
@@ -403,7 +404,7 @@ class ExtensionTests(unittest.TestCase):
         self.ext._active_prefix = "/prefix"
         self.ext.settings.set("speech-events", False)
         self.ext.settings.set("braille-events", False)
-        node = {"name": "OK", "role": 0x2B}
+        node = {"name": "OK", "role": 0x2C}
         self.ext._on_wine_event("/prefix", {"event": "focus", "node": node})
         self.assertEqual(_speak_log(self.ext), [])
         self.assertEqual(_braille_log(self.ext), [])

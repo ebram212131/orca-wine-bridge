@@ -9,6 +9,7 @@ AGENT_SRCS=(
         "wine-agent/wine_a11y_bridge.c"
         "wine-agent/bridge_controls.c"
         "wine-agent/bridge_uia_msaa.c"
+        "wine-agent/bridge_snapshot.c"
         "wine-agent/bridge_nvda_rpc.c"
 )
 # The 32-bit (WoW64) agent links everything above EXCEPT bridge_nvda_rpc.c
@@ -21,6 +22,7 @@ AGENT32_SRCS=(
         "wine-agent/wine_a11y_bridge.c"
         "wine-agent/bridge_controls.c"
         "wine-agent/bridge_uia_msaa.c"
+        "wine-agent/bridge_snapshot.c"
 )
 # widl-generated NVDA Controller server stubs, one file per bitness (the NDR
 # format strings differ between Win32 and Win64). Compiled from

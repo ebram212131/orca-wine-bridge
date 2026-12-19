@@ -206,6 +206,7 @@ extern IUIAutomation *g_uia;
 BOOL append_str(char **buf, size_t *cap, size_t *len, const char *s);
 void append_json_wstr(char **buf, size_t *cap, size_t *len, const wchar_t *ws);
 void append_wbuf(wchar_t *dst, size_t dstChars, const wchar_t *src);
+void strip_accel(wchar_t *text, size_t cap);
 void serialize_node_full(HWND hwnd, LONG idObject, LONG idChild,
                          ULONG_PTR itemHandle, IAccessible *ev_ia,
                          char **buf, size_t *cap, size_t *len,
